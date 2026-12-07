@@ -1,34 +1,47 @@
-//! `sill`: the brush-based Bash interpreter with sill's Windows adapter.
+//! `shill`: the brush-based Bash interpreter with native Windows adapter and enhanced MCP server.
 
 /// Runs the shell with the process's command line. Never returns normally.
 pub fn run() {
-    if std::env::args_os().nth(1).is_some_and(|a| a == NO_EDITOR_ARG) {
+    if std::env::args_os().nth(1).is_some_and(|a| a == hooks::HOOK_ARG) {
+        let rest: Vec<String> = std::env::args_os()
+            .skip(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        hooks::run_cli(&rest);
+    }
+    if std::env::args_os().nth(1).is_some_and(|a| a == NO_EDITOR_ARG || a == LEGACY_NO_EDITOR_ARG) {
         eprintln!(
-            "sill: git asked for an editor, and no one is at a terminal to use one: give the \
+            "shill: git asked for an editor, and no one is at a terminal to use one: give the \
              message with -m (or --no-edit to keep the one it has)"
         );
         std::process::exit(0);
     }
     #[cfg(windows)]
-    if std::env::args_os().nth(1).is_some_and(|a| a == console::HELPER_ARG) {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == console::HELPER_ARG || a == console::LEGACY_HELPER_ARG)
+    {
         console::run_helper();
     }
-    // A command of sill's MCP server: save the session's state as the shell ends. The
+    // A command of shill's MCP server: save the session's state as the shell ends. The
     // variable is the server's to this process only, so it isn't passed on.
-    if let Some(base) = std::env::var_os(mcp::STATE_VAR) {
+    if let Some(base) = std::env::var_os(mcp::STATE_VAR).or_else(|| std::env::var_os(mcp::LEGACY_STATE_VAR)) {
         // SAFETY: the process is single-threaded here (before the shell's runtime starts).
-        unsafe { std::env::remove_var(mcp::STATE_VAR) };
+        unsafe {
+            std::env::remove_var(mcp::STATE_VAR);
+            std::env::remove_var(mcp::LEGACY_STATE_VAR);
+        }
         brush_shell::session_state::save_on_exit(base.into());
     }
     trace_invocation();
     if std::env::args_os().skip(1).eq(["--help"]) {
-        // What sill is, before brush's option list: `--help` is where an agent that meets an
+        // What shill is, before brush's option list: `--help` is where an agent that meets an
         // unknown shell looks first.
         print!("{}", help_header());
     }
     if std::env::args_os().skip(1).eq(["--version"]) {
         println!(
-            "sill {} (brush {}, {})",
+            "shill {} (brush {}, {})",
             env!("CARGO_PKG_VERSION"),
             brush_shell::productinfo::PRODUCT_VERSION,
             brush_shell::productinfo::PRODUCT_GIT_VERSION
@@ -55,39 +68,47 @@ pub fn run() {
     brush_shell::entry::run();
 }
 
-/// The start of `--help`: sill, its MCP server and its settings.
+/// The start of `--help`: shill, its MCP server and its settings.
 fn help_header() -> String {
     format!(
         "\
-sill {}: native Bash for Windows, for coding agents (https://github.com/lemonadesaltbagel/sill)
+shill {}: native Bash for Windows, for coding agents (https://github.com/Locietta/shill)
 
   bash.exe -c 'COMMAND'    run a command          bash.exe SCRIPT [ARGS]   run a script
-  bash.exe --mcp           an MCP server on stdin/stdout (tools: bash, bash_output, bash_kill)
+  bash.exe --mcp           an MCP server on stdin/stdout (tools: bash, bash_wait, bash_output, bash_kill)
+  bash.exe --hook <event>  Antigravity lifecycle hook handler (pre-invocation, stop)
 
-Settings (environment): SILL_CONSOLE_CP (code page of sill's console, default 65001),
-SILL_MCP_ROOT (where MCP commands start), SILL_NO_ENV_DEFAULTS=1 (no agent defaults such as
-PAGER=cat), SILL_TRACE=FILE (log each invocation). Bundled tools are in SILL_TOOLS_DIR.
+Settings (environment): SHILL_CONSOLE_CP (code page, default 65001), SHILL_MCP_ROOT (where
+MCP commands start), SHILL_EVENTS_DIR (background job spool dir), SHILL_NO_ENV_DEFAULTS=1,
+SHILL_TRACE=FILE. Bundled tools are in SHILL_TOOLS_DIR (also mirrored to SILL_TOOLS_DIR).
 
-Shell options (sill is a fork of brush):
+Shell options (shill is a fork of sill/brush):
 
 ",
         env!("CARGO_PKG_VERSION")
     )
 }
 
-/// The argument that makes sill the editor git gets when no one is at a terminal (see
+/// The argument that makes shill the editor git gets when no one is at a terminal (see
 /// `env_defaults::no_editor_for_git`).
-const NO_EDITOR_ARG: &str = "--sill-no-editor";
+const NO_EDITOR_ARG: &str = "--shill-no-editor";
+const LEGACY_NO_EDITOR_ARG: &str = "--sill-no-editor";
 
 #[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested everywhere"))]
 mod script_hint;
 
+mod hooks;
 mod mcp;
 
-/// `SILL_TRACE=<file>` appends each invocation's arguments and working directory to the
-/// file, one JSON line each: what a harness actually ran, after its own rewriting.
+/// `SHILL_TRACE=<file>` (or `SILL_TRACE`) appends each invocation's arguments and working
+/// directory to the file, one JSON line each.
 fn trace_invocation() {
-    let Some(path) = std::env::var_os("SILL_TRACE").filter(|p| !p.is_empty()) else { return };
+    let Some(path) = std::env::var_os("SHILL_TRACE")
+        .or_else(|| std::env::var_os("SILL_TRACE"))
+        .filter(|p| !p.is_empty())
+    else {
+        return;
+    };
     let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let quote = |s: &str| {
@@ -142,8 +163,9 @@ mod console {
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
-    /// The argument that makes sill a console helper (see `attach_helper_console`).
-    pub(crate) const HELPER_ARG: &str = "--sill-console-helper";
+    /// The argument that makes shill a console helper (see `attach_helper_console`).
+    pub(crate) const HELPER_ARG: &str = "--shill-console-helper";
+    pub(crate) const LEGACY_HELPER_ARG: &str = "--sill-console-helper";
 
     /// `ALLOC_CONSOLE_OPTIONS`, declared here: the function is looked up at run time, so
     /// sill still starts on Windows versions without it.
@@ -188,7 +210,9 @@ mod console {
         let ids: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
         // SAFETY: plain Win32 calls.
         let saved: Vec<HANDLE> = ids.iter().map(|&id| unsafe { GetStdHandle(id) }).collect();
-        let forced_fallback = std::env::var_os("SILL_CONSOLE_FALLBACK").is_some_and(|v| v == "1");
+        let forced_fallback = std::env::var_os("SHILL_CONSOLE_FALLBACK")
+            .or_else(|| std::env::var_os("SILL_CONSOLE_FALLBACK"))
+            .is_some_and(|v| v == "1");
         let ok = match alloc_console_with_options() {
             Some(alloc) if !forced_fallback => alloc(),
             _ => attach_helper_console(),
@@ -221,9 +245,10 @@ mod console {
         }
     }
 
-    /// Sets the console's code pages: UTF-8, or `SILL_CONSOLE_CP`.
+    /// Sets the console's code pages: UTF-8, or `SHILL_CONSOLE_CP` / `SILL_CONSOLE_CP`.
     fn set_code_page() {
-        let cp = std::env::var("SILL_CONSOLE_CP")
+        let cp = std::env::var("SHILL_CONSOLE_CP")
+            .or_else(|_| std::env::var("SILL_CONSOLE_CP"))
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(65001);
@@ -263,6 +288,7 @@ mod console {
         let Ok(exe) = std::env::current_exe() else { return false };
         let Ok(mut helper) = std::process::Command::new(exe)
             .arg(HELPER_ARG)
+            .env_remove("SHILL_TRACE")
             .env_remove("SILL_TRACE")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::piped())
@@ -313,13 +339,19 @@ mod tools {
         if let Some(exe_dir) = real_exe().and_then(|e| e.parent().map(PathBuf::from)) {
             dirs.push(exe_dir);
         }
-        if !std::env::var_os("SILL_NO_TOOLS").is_some_and(|v| !v.is_empty() && v != "0")
+        let no_tools = std::env::var_os("SHILL_NO_TOOLS")
+            .or_else(|| std::env::var_os("SILL_NO_TOOLS"))
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        if !no_tools
             && let Some(dir) = tools_dir()
         {
             // SAFETY: called first thing in `main`, before the shell starts any threads.
-            // The launcher treats programs in this directory as sill's own (see brush-core
-            // `push_args`); it's also visible to scripts.
-            unsafe { std::env::set_var("SILL_TOOLS_DIR", &dir) };
+            // Mirror both SHILL_TOOLS_DIR and SILL_TOOLS_DIR so brush-core's bundled-tool
+            // detection and external scripts both find the tools directory.
+            unsafe {
+                std::env::set_var("SHILL_TOOLS_DIR", &dir);
+                std::env::set_var("SILL_TOOLS_DIR", &dir);
+            }
             dirs.push(dir);
         }
 
@@ -484,7 +516,10 @@ mod env_defaults {
     }
 
     pub(crate) fn apply() {
-        if std::env::var_os("SILL_NO_ENV_DEFAULTS").is_some_and(|v| !v.is_empty() && v != "0") {
+        let no_defaults = std::env::var_os("SHILL_NO_ENV_DEFAULTS")
+            .or_else(|| std::env::var_os("SILL_NO_ENV_DEFAULTS"))
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        if no_defaults {
             return;
         }
         english_messages();
@@ -502,7 +537,7 @@ mod env_defaults {
         git_quotepath_off();
         // ripgrep's config shipped beside it (scripts/package-windows.ps1): `/` separators.
         if std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
-            && let Some(dir) = std::env::var_os("SILL_TOOLS_DIR")
+            && let Some(dir) = std::env::var_os("SHILL_TOOLS_DIR").or_else(|| std::env::var_os("SILL_TOOLS_DIR"))
         {
             let rc = std::path::Path::new(&dir).join("ripgreprc");
             if rc.is_file() {

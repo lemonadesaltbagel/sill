@@ -37,7 +37,7 @@ impl Client {
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": caps, "clientInfo": {"name": "test", "version": "1"}}),
         );
-        assert_eq!(info["serverInfo"]["name"], "sill");
+        assert_eq!(info["serverInfo"]["name"], "shill");
         c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}));
         c
     }
@@ -99,12 +99,12 @@ fn workdir(name: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn lists_three_tools_with_plain_schemas() {
+fn lists_four_tools_with_plain_schemas() {
     let mut c = Client::start(&workdir("list"));
     let tools = c.request("tools/list", json!({}));
     let mut names: Vec<_> = tools["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
     names.sort();
-    assert_eq!(names, ["bash", "bash_kill", "bash_output"]);
+    assert_eq!(names, ["bash", "bash_kill", "bash_output", "bash_wait"]);
     // Integer formats clients' schema checkers know (Gemini's rejects "uint32").
     assert!(!tools.to_string().contains("uint"), "{tools}");
 }
@@ -255,4 +255,116 @@ fn starts_in_the_root_the_client_offers() {
     let mut c = Client::start_with_root(&workdir("root-elsewhere"), Some(&root));
     let r = c.bash("basename \"$PWD\"");
     assert!(r.starts_with(&format!("{}\n", root.file_name().unwrap().to_string_lossy())), "{r}");
+}
+
+#[test]
+fn auto_backgrounds_on_wait_ms_without_killing() {
+    let mut c = Client::start(&workdir("autobg"));
+    let (r, err) = c.call(
+        "bash",
+        json!({"command": "echo early; sleep 1; echo finished_ok", "wait_ms": 300}),
+    );
+    assert!(!err, "{r}");
+    assert!(r.contains("still running as background job "), "{r}");
+    let marker = "still running as background job ";
+    let at = r.find(marker).unwrap() + marker.len();
+    let id: u64 = r[at..].split(' ').next().unwrap().parse().unwrap();
+
+    let (w, err) = c.call("bash_wait", json!({"ids": [id], "mode": "all", "wait_ms": 10000}));
+    assert!(!err, "{w}");
+    assert!(w.contains("finished_ok") && w.contains("ended, exit 0"), "{w}");
+}
+
+#[test]
+fn bash_wait_supports_any_all_and_ignores_daemons() {
+    let mut c = Client::start(&workdir("wait-multi"));
+    let (r1, _) = c.call("bash", json!({"command": "sleep 0.2; echo fast_done", "run_in_background": true}));
+    let (r2, _) = c.call("bash", json!({"command": "sleep 1.2; echo slow_done", "run_in_background": true}));
+    let (rd, _) = c.call(
+        "bash",
+        json!({"command": "sleep 60", "run_in_background": true, "is_daemon": true}),
+    );
+    let parse_id = |s: &str| -> u64 {
+        s["started background job ".len()..].split(' ').next().unwrap().parse().unwrap()
+    };
+    let id1 = parse_id(&r1);
+    let id2 = parse_id(&r2);
+    let id_daemon = parse_id(&rd);
+
+    // Wait-any returns fast job quickly while slow job still runs.
+    let (w_any, err) = c.call("bash_wait", json!({"ids": [id1, id2], "mode": "any", "wait_ms": 10000}));
+    assert!(!err, "{w_any}");
+    assert!(w_any.contains("fast_done") && w_any.contains("ended, exit 0"), "{w_any}");
+
+    // Default wait-all (omitting ids) waits for slow job and ignores the daemon.
+    let (w_all, err) = c.call("bash_wait", json!({"mode": "all", "wait_ms": 10000}));
+    assert!(!err, "{w_all}");
+    assert!(w_all.contains("slow_done") && w_all.contains("ended, exit 0"), "{w_all}");
+    assert!(!w_all.contains(&format!("[job {id_daemon}]")), "{w_all}");
+
+    let (k, err) = c.call("bash_kill", json!({"id": id_daemon}));
+    assert!(!err && k.contains("(stopped)"), "{k}");
+}
+
+#[test]
+fn hook_cli_delivers_completion_from_live_mcp_server() {
+    let dir = workdir("hook-e2e");
+    let events = dir.join("events");
+    std::fs::create_dir_all(&events).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bash"))
+        .arg("--mcp")
+        .env("SHILL_EVENTS_DIR", &events)
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("start bash --mcp");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut c = Client { child, stdin, stdout, next: 0, root: None };
+    let _ = c.request(
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}),
+    );
+    c.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}));
+
+    let (r, err) = c.call("bash", json!({"command": "echo hook_payload_ok", "run_in_background": true}));
+    assert!(!err && r.starts_with("started background job "), "{r}");
+
+    // Invoke `shill --hook stop --wait-secs 5` while the job finishes.
+    let payload = json!({
+        "conversationId": "conv-e2e",
+        "workspacePaths": [dir.to_string_lossy()],
+        "cwd": dir.to_string_lossy(),
+        "terminationReason": "NO_TOOL_CALL"
+    })
+    .to_string();
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_shill"))
+        .args(["--hook", "stop", "--wait-secs", "5"])
+        .env("SHILL_EVENTS_DIR", &events)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run shill --hook stop");
+    hook.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    let out = hook.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["decision"], "continue", "{v}");
+    assert!(v["reason"].as_str().unwrap().contains("hook_payload_ok"), "{v}");
+
+    // Follow-up pre-invocation sees nothing new (deduped) -> `{}` (KV-cache safe).
+    let mut pre = Command::new(env!("CARGO_BIN_EXE_shill"))
+        .args(["--hook", "pre-invocation"])
+        .env("SHILL_EVENTS_DIR", &events)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("run shill --hook pre-invocation");
+    pre.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    let pre_out = pre.wait_with_output().unwrap();
+    let pv: Value = serde_json::from_slice(&pre_out.stdout).unwrap();
+    assert_eq!(pv, json!({}), "{pv}");
 }

@@ -40,7 +40,7 @@ pub fn run(args: &[&str], cwd: Option<&std::path::Path>) -> Run {
 /// As [`run`], for something slow by nature (Visual Studio's `vcvarsall`).
 pub fn run_within(args: &[&str], cwd: Option<&std::path::Path>, timeout: Duration) -> Run {
     let script = args.join(" ");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sill"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shill"));
     cmd.args(args);
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0 (2026-12-07)
+
+Forked from `lemonadesaltbagel/sill` v0.6.4 as `Locietta/shill`.
+
+### MCP server & Antigravity hooks
+- **Auto-backgrounding `wait_ms` on `bash`**: long-running commands past `wait_ms` (default 120 s when `timeout_ms` is unset) automatically promote to a background job instead of being killed; explicit `timeout_ms` retains hard-kill semantics.
+- **Multi-job `bash_wait(ids, mode="any"|"all", wait_ms)`**: event-driven (`tokio::sync::Notify`) wait across one, several, or all active non-daemon jobs with 5-second MCP `notifications/progress` heartbeats.
+- **`is_daemon` flag on `bash`**: marks long-lived servers/watchers so default `bash_wait` and stop hooks do not block on them.
+- **Atomic job event spool + native `--hook` CLI (`shill --hook pre-invocation` / `shill --hook stop`)**: delivers background job completion notices to Antigravity with zero polling and zero KV-cache churn on idle invocations.
+
 ## 0.6.4 (2026-11-04)
 
 ### Fixes

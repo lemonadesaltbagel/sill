@@ -1,5 +1,5 @@
-//! `sill` entry point.
+//! `shill` entry point.
 
 fn main() {
-    sill::run();
+    shill::run();
 }

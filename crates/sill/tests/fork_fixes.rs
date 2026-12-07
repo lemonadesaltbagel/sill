@@ -242,7 +242,7 @@ fn cmd_c_with_separate_words_quotes_spaced_ones() {
 fn bundled_tools_accept_msys_drive_paths() {
     // busybox tools in tools\ are sill's own; `find /c/...` silently found nothing before.
     // (Only meaningful in the packaged layout; skipped when there's no tools dir.)
-    let tools = std::path::Path::new(env!("CARGO_BIN_EXE_sill")).with_file_name("tools");
+    let tools = std::path::Path::new(env!("CARGO_BIN_EXE_shill")).with_file_name("tools");
     if !tools.is_dir() {
         return;
     }
@@ -306,7 +306,7 @@ fn process_substitution_redirect_still_works() {
 #[test]
 #[cfg(windows)]
 fn bash_on_path_is_sill_itself() {
-    let exe_dir = std::path::Path::new(env!("CARGO_BIN_EXE_sill"))
+    let exe_dir = std::path::Path::new(env!("CARGO_BIN_EXE_shill"))
         .parent()
         .unwrap()
         .to_string_lossy()
@@ -321,7 +321,7 @@ fn bash_on_path_is_sill_itself() {
 fn env_defaults_are_set_but_user_values_win() {
     let r = common::run(&["-c", "echo \"$PYTHONUTF8|$MSBUILDDISABLENODEREUSE|${FORCE_COLOR-unset}\""], None);
     assert_eq!(r.stdout.trim(), "1|1|unset");
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sill"));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_shill"));
     let out = cmd.args(["-c", "echo $PYTHONUTF8"]).env("PYTHONUTF8", "0").output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
 }
@@ -364,7 +364,7 @@ fn git_paths_are_utf8() {
     let script = "git init -q && git add -A && git ls-files";
     let r = common::run(&["-c", script], Some(&dir));
     assert_eq!(r.stdout.trim(), "中文.txt", "{}", r.stderr);
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_sill"));
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_shill"));
     let out = cmd.args(["-c", "git ls-files"]).current_dir(&dir).env("GIT_CONFIG_COUNT", "0").output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("\\344"), "user's GIT_CONFIG_COUNT wins");
 }

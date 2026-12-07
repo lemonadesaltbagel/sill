@@ -1,14 +1,14 @@
 [package]
-name = "sill"
-version = "0.6.4"
-description = "Agent-first Bash runtime for native Windows (drop-in bash.exe)"
+name = "shill"
+version = "0.7.0"
+description = "Agent-first Bash runtime for native Windows (drop-in bash.exe, fork of sill)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 # Two names, one program: `bash` is the drop-in name harnesses look for.
 [[bin]]
-name = "sill"
+name = "shill"
 path = "src/main.rs"
 
 [[bin]]

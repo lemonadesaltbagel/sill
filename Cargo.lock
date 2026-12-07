@@ -3212,6 +3212,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "shill"
+version = "0.7.0"
+dependencies = [
+ "brush-core",
+ "brush-shell",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3246,20 +3260,6 @@ checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
 dependencies = [
  "errno",
  "libc",
-]
-
-[[package]]
-name = "sill"
-version = "0.6.4"
-dependencies = [
- "brush-core",
- "brush-shell",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
