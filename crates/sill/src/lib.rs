@@ -2,14 +2,20 @@
 
 /// Runs the shell with the process's command line. Never returns normally.
 pub fn run() {
-    if std::env::args_os().nth(1).is_some_and(|a| a == hooks::HOOK_ARG) {
-        let rest: Vec<String> = std::env::args_os()
-            .skip(2)
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let rest_args = args.get(1..).unwrap_or(&[]);
+
+    if rest_args.first().is_some_and(|a| a == hooks::HOOK_ARG) {
+        let rest: Vec<String> = rest_args[1..]
+            .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         hooks::run_cli(&rest);
     }
-    if std::env::args_os().nth(1).is_some_and(|a| a == NO_EDITOR_ARG || a == LEGACY_NO_EDITOR_ARG) {
+    if rest_args
+        .first()
+        .is_some_and(|a| a == NO_EDITOR_ARG || a == LEGACY_NO_EDITOR_ARG)
+    {
         eprintln!(
             "shill: git asked for an editor, and no one is at a terminal to use one: give the \
              message with -m (or --no-edit to keep the one it has)"
@@ -17,15 +23,15 @@ pub fn run() {
         std::process::exit(0);
     }
     #[cfg(windows)]
-    if std::env::args_os()
-        .nth(1)
+    if rest_args
+        .first()
         .is_some_and(|a| a == console::HELPER_ARG || a == console::LEGACY_HELPER_ARG)
     {
         console::run_helper();
     }
     // A command of shill's MCP server: save the session's state as the shell ends. The
     // variable is the server's to this process only, so it isn't passed on.
-    if let Some(base) = std::env::var_os(mcp::STATE_VAR).or_else(|| std::env::var_os(mcp::LEGACY_STATE_VAR)) {
+    if let Some(base) = util::env_var_os("MCP_STATE") {
         // SAFETY: the process is single-threaded here (before the shell's runtime starts).
         unsafe {
             std::env::remove_var(mcp::STATE_VAR);
@@ -33,13 +39,13 @@ pub fn run() {
         }
         brush_shell::session_state::save_on_exit(base.into());
     }
-    trace_invocation();
-    if std::env::args_os().skip(1).eq(["--help"]) {
+    trace_invocation(&args);
+    if rest_args.len() == 1 && rest_args[0] == "--help" {
         // What shill is, before brush's option list: `--help` is where an agent that meets an
         // unknown shell looks first.
         print!("{}", help_header());
     }
-    if std::env::args_os().skip(1).eq(["--version"]) {
+    if rest_args.len() == 1 && rest_args[0] == "--version" {
         println!(
             "shill {} (brush {}, {})",
             env!("CARGO_PKG_VERSION"),
@@ -55,13 +61,15 @@ pub fn run() {
         tools::put_tools_dir_on_path();
         tools::ensure_drive_tmp();
         env_defaults::apply();
-        let args: Vec<String> =
-            std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        if let Some(note) = script_hint::hint(&args, |name| std::env::var(name).ok()) {
+        let rest_str: Vec<String> = rest_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        if let Some(note) = script_hint::hint(&rest_str, |name| std::env::var(name).ok()) {
             eprintln!("{note}");
         }
     }
-    if std::env::args_os().skip(1).eq([mcp::ARG]) {
+    if rest_args.len() == 1 && rest_args[0] == mcp::ARG {
         mcp::serve();
     }
 
@@ -94,44 +102,48 @@ Shell options (shill is a fork of sill/brush):
 const NO_EDITOR_ARG: &str = "--shill-no-editor";
 const LEGACY_NO_EDITOR_ARG: &str = "--sill-no-editor";
 
-#[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested everywhere"))]
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used on Windows; tested everywhere")
+)]
 mod script_hint;
 
 mod hooks;
 mod mcp;
+mod util;
+
+fn format_trace_line(pid: u32, cwd: &str, argv: &[String]) -> String {
+    let mut line = serde_json::json!({
+        "pid": pid,
+        "cwd": cwd,
+        "argv": argv,
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
 
 /// `SHILL_TRACE=<file>` (or `SILL_TRACE`) appends each invocation's arguments and working
 /// directory to the file, one JSON line each.
-fn trace_invocation() {
-    let Some(path) = std::env::var_os("SHILL_TRACE")
-        .or_else(|| std::env::var_os("SILL_TRACE"))
-        .filter(|p| !p.is_empty())
-    else {
+fn trace_invocation(args: &[std::ffi::OsString]) {
+    use std::io::Write as _;
+
+    let Some(path) = util::env_var_os("TRACE") else {
         return;
     };
-    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
-    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let quote = |s: &str| {
-        let mut out = String::from('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    };
-    let line = format!(
-        "{{\"pid\":{},\"cwd\":{},\"argv\":[{}]}}\n",
-        std::process::id(),
-        quote(&cwd),
-        args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(",")
-    );
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    let argv: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let line = format_trace_line(std::process::id(), &cwd, &argv);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -158,8 +170,8 @@ fn trace_invocation() {
 mod console {
     use windows_sys::Win32::Foundation::{HANDLE, S_OK};
     use windows_sys::Win32::System::Console::{
-        AttachConsole, GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
-        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleOutputCP, SetStdHandle,
+        AttachConsole, GetConsoleCP, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleOutputCP, SetStdHandle,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
@@ -176,7 +188,8 @@ mod console {
         show_window: u16,
     }
     const ALLOC_CONSOLE_MODE_NO_WINDOW: i32 = 2;
-    type AllocConsoleWithOptions = unsafe extern "system" fn(*const AllocConsoleOptions, *mut i32) -> i32;
+    type AllocConsoleWithOptions =
+        unsafe extern "system" fn(*const AllocConsoleOptions, *mut i32) -> i32;
 
     /// Makes sill's own standard handles non-inheritable. Windows gives a child every
     /// inheritable handle of its parent, so a background job (`server > log 2>&1 &`) kept a
@@ -184,7 +197,9 @@ mod console {
     /// any `communicate()`-style runner) waited until its timeout. Children still get their
     /// standard streams: the launcher passes them as duplicates made for each child.
     pub(crate) fn own_std_handles() {
-        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation};
+        use windows_sys::Win32::Foundation::{
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
         for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             // SAFETY: plain Win32 calls; a failure (no handle, a console) is harmless.
             unsafe {
@@ -210,9 +225,7 @@ mod console {
         let ids: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
         // SAFETY: plain Win32 calls.
         let saved: Vec<HANDLE> = ids.iter().map(|&id| unsafe { GetStdHandle(id) }).collect();
-        let forced_fallback = std::env::var_os("SHILL_CONSOLE_FALLBACK")
-            .or_else(|| std::env::var_os("SILL_CONSOLE_FALLBACK"))
-            .is_some_and(|v| v == "1");
+        let forced_fallback = super::util::env_flag("CONSOLE_FALLBACK");
         let ok = match alloc_console_with_options() {
             Some(alloc) if !forced_fallback => alloc(),
             _ => attach_helper_console(),
@@ -247,9 +260,7 @@ mod console {
 
     /// Sets the console's code pages: UTF-8, or `SHILL_CONSOLE_CP` / `SILL_CONSOLE_CP`.
     fn set_code_page() {
-        let cp = std::env::var("SHILL_CONSOLE_CP")
-            .or_else(|_| std::env::var("SILL_CONSOLE_CP"))
-            .ok()
+        let cp = super::util::env_var("CONSOLE_CP")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(65001);
         // SAFETY: plain Win32 calls on sill's own console.
@@ -272,9 +283,13 @@ mod console {
             // SAFETY: the documented signature of AllocConsoleWithOptions.
             let alloc: AllocConsoleWithOptions = std::mem::transmute(proc);
             Some(move || {
-                let options = AllocConsoleOptions { mode: ALLOC_CONSOLE_MODE_NO_WINDOW, use_show_window: 0, show_window: 0 };
+                let options = AllocConsoleOptions {
+                    mode: ALLOC_CONSOLE_MODE_NO_WINDOW,
+                    use_show_window: 0,
+                    show_window: 0,
+                };
                 let mut result = 0;
-                alloc(&options, &mut result) == S_OK
+                alloc(&raw const options, &raw mut result) == S_OK
             })
         }
     }
@@ -285,7 +300,9 @@ mod console {
     fn attach_helper_console() -> bool {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let Ok(exe) = std::env::current_exe() else { return false };
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
         let Ok(mut helper) = std::process::Command::new(exe)
             .arg(HELPER_ARG)
             .env_remove("SHILL_TRACE")
@@ -339,12 +356,8 @@ mod tools {
         if let Some(exe_dir) = real_exe().and_then(|e| e.parent().map(PathBuf::from)) {
             dirs.push(exe_dir);
         }
-        let no_tools = std::env::var_os("SHILL_NO_TOOLS")
-            .or_else(|| std::env::var_os("SILL_NO_TOOLS"))
-            .is_some_and(|v| !v.is_empty() && v != "0");
-        if !no_tools
-            && let Some(dir) = tools_dir()
-        {
+        let no_tools = super::util::env_flag("NO_TOOLS");
+        if !no_tools && let Some(dir) = tools_dir() {
             // SAFETY: called first thing in `main`, before the shell starts any threads.
             // Mirror both SHILL_TOOLS_DIR and SILL_TOOLS_DIR so brush-core's bundled-tool
             // detection and external scripts both find the tools directory.
@@ -359,7 +372,10 @@ mod tools {
         let present: Vec<PathBuf> = std::env::split_paths(&current).collect();
         let mut path = OsString::new();
         for dir in dirs {
-            if present.iter().any(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str())) {
+            if present
+                .iter()
+                .any(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
+            {
                 continue;
             }
             path.push(dir.as_os_str());
@@ -377,9 +393,15 @@ mod tools {
     /// directory every program given a `/tmp/...` path opens (and Claude Code's file tools
     /// use). Create it if it's missing so `> /tmp/x` works; failures are ignored.
     pub(crate) fn ensure_drive_tmp() {
-        let Ok(cwd) = std::env::current_dir() else { return };
-        let Some(std::path::Component::Prefix(prefix)) = cwd.components().next() else { return };
-        let tmp = PathBuf::from(prefix.as_os_str()).join("\\tmp");
+        let Ok(cwd) = std::env::current_dir() else {
+            return;
+        };
+        let Some(std::path::Component::Prefix(prefix)) = cwd.components().next() else {
+            return;
+        };
+        let mut tmp = OsString::from(prefix.as_os_str());
+        tmp.push("\\tmp");
+        let tmp = PathBuf::from(tmp);
         if !tmp.is_dir() {
             let _ = std::fs::create_dir(&tmp);
         }
@@ -390,13 +412,13 @@ mod tools {
     /// no `tools`.
     fn real_exe() -> Option<PathBuf> {
         let exe = std::env::current_exe().ok()?;
-        let Ok(real) = std::fs::canonicalize(&exe) else { return Some(exe) };
-        let real = real.to_string_lossy();
-        let plain = match real.strip_prefix(r"\\?\UNC\") {
-            Some(unc) => format!(r"\\{unc}"),
-            None => real.strip_prefix(r"\\?\").unwrap_or(&real).to_owned(),
+        let Ok(real) = std::fs::canonicalize(&exe) else {
+            return Some(exe);
         };
-        Some(PathBuf::from(plain))
+        let real = real.to_string_lossy();
+        Some(PathBuf::from(
+            super::util::strip_verbatim_prefix(&real).into_owned(),
+        ))
     }
 
     fn tools_dir() -> Option<PathBuf> {
@@ -453,10 +475,14 @@ mod env_defaults {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
         let globals = [
             std::env::var_os("GIT_CONFIG_GLOBAL").map(std::path::PathBuf::from),
-            home.as_ref().map(|h| std::path::Path::new(h).join(".gitconfig")),
+            home.as_ref()
+                .map(|h| std::path::Path::new(h).join(".gitconfig")),
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(std::path::PathBuf::from)
-                .or_else(|| home.as_ref().map(|h| std::path::Path::new(h).join(".config")))
+                .or_else(|| {
+                    home.as_ref()
+                        .map(|h| std::path::Path::new(h).join(".config"))
+                })
                 .map(|d| d.join("git").join("config")),
         ];
         let mentioned = globals.iter().flatten().any(|f| {
@@ -465,7 +491,11 @@ mod env_defaults {
         if mentioned {
             return;
         }
-        for (name, value) in [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "core.quotepath"), ("GIT_CONFIG_VALUE_0", "false")] {
+        for (name, value) in [
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "core.quotepath"),
+            ("GIT_CONFIG_VALUE_0", "false"),
+        ] {
             // SAFETY: called first thing in `main`, before the shell starts any threads.
             unsafe { std::env::set_var(name, value) };
         }
@@ -482,7 +512,10 @@ mod env_defaults {
             .iter()
             .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()));
         if let Some(locale) = wanted
-            && !(locale == "C" || locale == "POSIX" || locale.starts_with("C.") || locale.starts_with("en"))
+            && !(locale == "C"
+                || locale == "POSIX"
+                || locale.starts_with("C.")
+                || locale.starts_with("en"))
         {
             return;
         }
@@ -492,7 +525,9 @@ mod env_defaults {
         let languages: Vec<u16> = "en-US\0\0".encode_utf16().collect();
         let mut count = 0u32;
         // SAFETY: a double-NUL-terminated list of one language name.
-        unsafe { SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, languages.as_ptr(), &raw mut count) };
+        unsafe {
+            SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, languages.as_ptr(), &raw mut count)
+        };
         // SAFETY: plain Win32 call; 0x0409 is en-US.
         unsafe { SetThreadUILanguage(0x0409) };
     }
@@ -509,17 +544,17 @@ mod env_defaults {
             return;
         }
         if let Ok(exe) = std::env::current_exe() {
-            let exe = exe.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
+            let exe = exe
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace('\'', "'\\''");
             // SAFETY: as in `apply`.
             unsafe { std::env::set_var("GIT_EDITOR", format!("'{exe}' {}", super::NO_EDITOR_ARG)) };
         }
     }
 
     pub(crate) fn apply() {
-        let no_defaults = std::env::var_os("SHILL_NO_ENV_DEFAULTS")
-            .or_else(|| std::env::var_os("SILL_NO_ENV_DEFAULTS"))
-            .is_some_and(|v| !v.is_empty() && v != "0");
-        if no_defaults {
+        if super::util::env_flag("NO_ENV_DEFAULTS") {
             return;
         }
         english_messages();
@@ -537,7 +572,7 @@ mod env_defaults {
         git_quotepath_off();
         // ripgrep's config shipped beside it (scripts/package-windows.ps1): `/` separators.
         if std::env::var_os("RIPGREP_CONFIG_PATH").is_none()
-            && let Some(dir) = std::env::var_os("SHILL_TOOLS_DIR").or_else(|| std::env::var_os("SILL_TOOLS_DIR"))
+            && let Some(dir) = super::util::env_var_os("TOOLS_DIR")
         {
             let rc = std::path::Path::new(&dir).join("ripgreprc");
             if rc.is_file() {
@@ -545,5 +580,24 @@ mod env_defaults {
                 unsafe { std::env::set_var("RIPGREP_CONFIG_PATH", rc) };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_line_is_valid_json() {
+        let line = format_trace_line(
+            42,
+            r#"C:\work\dir "quoted""#,
+            &["bash".into(), "-c".into(), "echo 'a\nb'\t".into()],
+        );
+        assert!(line.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["pid"], 42);
+        assert_eq!(parsed["cwd"], r#"C:\work\dir "quoted""#);
+        assert_eq!(parsed["argv"][2], "echo 'a\nb'\t");
     }
 }

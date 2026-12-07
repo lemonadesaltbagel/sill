@@ -47,7 +47,9 @@ impl fmt::Display for EncodeError {
         // These strings are the `expected_error` values in the spec vectors.
         f.write_str(match self {
             Self::NulInArgument => "NUL in argument",
-            Self::NewlineInCmdCommand => "cmd.exe runs only the first line of a command with a newline",
+            Self::NewlineInCmdCommand => {
+                "cmd.exe runs only the first line of a command with a newline"
+            }
             Self::InvalidUtf8 => "argument is not valid UTF-8",
             Self::EmptyProgram => "empty program name",
             Self::BadProgramName => "program name may not contain '\"' or NUL",
@@ -116,7 +118,7 @@ fn push_exe_arg(out: &mut String, arg: &str) -> Result<(), EncodeError> {
 /// Encode `argv` (with `argv[0]` the resolved program path) as
 /// `lpCommandLine` for a CRT-parsing executable.
 pub fn encode_exe<S: AsRef<str>>(argv: &[S]) -> Result<String, EncodeError> {
-    let program = argv.first().map(AsRef::as_ref).unwrap_or("");
+    let program = argv.first().map_or("", AsRef::as_ref);
     if program.is_empty() {
         return Err(EncodeError::EmptyProgram);
     }
@@ -185,7 +187,7 @@ fn push_bat_arg(out: &mut String, arg: &str) -> Result<(), EncodeError> {
 /// Encode `argv` (with `argv[0]` the resolved `.bat`/`.cmd` path) as
 /// `lpCommandLine` for `cmd.exe`.
 pub fn encode_bat<S: AsRef<str>>(argv: &[S]) -> Result<String, EncodeError> {
-    let script = argv.first().map(AsRef::as_ref).unwrap_or("");
+    let script = argv.first().map_or("", AsRef::as_ref);
     if script.contains('"') || script.ends_with('\\') {
         return Err(EncodeError::BadScriptName);
     }
@@ -232,7 +234,11 @@ pub fn encode_cmd_exe_args<S: AsRef<str>>(args: &[S]) -> Result<String, EncodeEr
         if args.iter().any(|a| a.contains('\0')) {
             return Err(EncodeError::NulInArgument);
         }
-        return Ok(args.iter().map(|a| cmd_word(a)).collect::<Vec<_>>().join(" "));
+        return Ok(args
+            .iter()
+            .map(|a| cmd_word(a))
+            .collect::<Vec<_>>()
+            .join(" "));
     };
 
     let mut out = Vec::new();
@@ -260,7 +266,11 @@ pub fn encode_cmd_exe_args<S: AsRef<str>>(args: &[S]) -> Result<String, EncodeEr
     }
     let command = match rest {
         [single] => (*single).to_owned(),
-        _ => rest.iter().map(|a| cmd_word(a)).collect::<Vec<_>>().join(" "),
+        _ => rest
+            .iter()
+            .map(|a| cmd_word(a))
+            .collect::<Vec<_>>()
+            .join(" "),
     };
     out.push(format!("\"{command}\""));
     let line = out.join(" ");
@@ -276,7 +286,9 @@ fn cmd_word(a: &str) -> String {
     if a.is_empty() {
         return "\"\"".to_owned();
     }
-    if a.contains([' ', '\t', '&', '|', '<', '>', '(', ')', '^', ',', ';', '=']) && !a.starts_with('"') {
+    if a.contains([' ', '\t', '&', '|', '<', '>', '(', ')', '^', ',', ';', '='])
+        && !a.starts_with('"')
+    {
         format!("\"{a}\"")
     } else {
         a.to_owned()
@@ -302,14 +314,26 @@ mod cmd_exe_tests {
             r#"call "C:\Program Files\VS\vcvars64.bat" >nul && cl /nologo src\hello.c"#,
         ])
         .unwrap();
-        assert_eq!(got, r#"/s /c "call "C:\Program Files\VS\vcvars64.bat" >nul && cl /nologo src\hello.c""#);
+        assert_eq!(
+            got,
+            r#"/s /c "call "C:\Program Files\VS\vcvars64.bat" >nul && cl /nologo src\hello.c""#
+        );
     }
 
     #[test]
     fn switches_before_c_are_kept() {
-        assert_eq!(encode_cmd_exe_args(&["/d", "/c", "exit 3"]).unwrap(), r#"/d /s /c "exit 3""#);
-        assert_eq!(encode_cmd_exe_args(&["/d", "/s", "/c", "ver"]).unwrap(), r#"/d /s /c "ver""#);
-        assert_eq!(encode_cmd_exe_args(&["/D", "/K", "echo hi"]).unwrap(), r#"/D /s /K "echo hi""#);
+        assert_eq!(
+            encode_cmd_exe_args(&["/d", "/c", "exit 3"]).unwrap(),
+            r#"/d /s /c "exit 3""#
+        );
+        assert_eq!(
+            encode_cmd_exe_args(&["/d", "/s", "/c", "ver"]).unwrap(),
+            r#"/d /s /c "ver""#
+        );
+        assert_eq!(
+            encode_cmd_exe_args(&["/D", "/K", "echo hi"]).unwrap(),
+            r#"/D /s /K "echo hi""#
+        );
     }
 
     #[test]
@@ -318,8 +342,14 @@ mod cmd_exe_tests {
             encode_cmd_exe_args(&["/c", "dir", "/b", r"C:\Program Files"]).unwrap(),
             r#"/s /c "dir /b "C:\Program Files"""#
         );
-        assert_eq!(encode_cmd_exe_args(&["/c", "exit", "3"]).unwrap(), r#"/s /c "exit 3""#);
-        assert_eq!(encode_cmd_exe_args(&["/c", "echo", "a&b"]).unwrap(), r#"/s /c "echo "a&b"""#);
+        assert_eq!(
+            encode_cmd_exe_args(&["/c", "exit", "3"]).unwrap(),
+            r#"/s /c "exit 3""#
+        );
+        assert_eq!(
+            encode_cmd_exe_args(&["/c", "echo", "a&b"]).unwrap(),
+            r#"/s /c "echo "a&b"""#
+        );
     }
 
     #[test]
@@ -333,12 +363,17 @@ mod cmd_exe_tests {
     #[test]
     fn without_c_it_is_ordinary_encoding() {
         assert_eq!(encode_cmd_exe_args(&["/?"]).unwrap(), "/?");
-        assert_eq!(encode_cmd_exe_args(&["/q", r"C:\a b"]).unwrap(), r#"/q "C:\a b""#);
+        assert_eq!(
+            encode_cmd_exe_args(&["/q", r"C:\a b"]).unwrap(),
+            r#"/q "C:\a b""#
+        );
     }
 
     #[test]
     fn detects_cmd_exe() {
-        assert!(is_cmd_exe(std::path::Path::new(r"C:\Windows\System32\cmd.exe")));
+        assert!(is_cmd_exe(std::path::Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
         assert!(is_cmd_exe(std::path::Path::new("CMD.EXE")));
         assert!(is_cmd_exe(std::path::Path::new("cmd")));
         assert!(!is_cmd_exe(std::path::Path::new("cmdlet.exe")));
@@ -364,7 +399,10 @@ mod msys_tests {
         assert_eq!(f("//c"), Some("/c"));
         assert_eq!(f("//F"), Some("/F"));
         assert_eq!(f("//PID"), Some("/PID"));
-        assert_eq!(f("//p:Configuration=Release"), Some("/p:Configuration=Release"));
+        assert_eq!(
+            f("//p:Configuration=Release"),
+            Some("/p:Configuration=Release")
+        );
         assert_eq!(f("//server/share"), None);
         assert_eq!(f("///x"), None);
         assert_eq!(f("//"), None);
@@ -412,10 +450,24 @@ mod local_batch_tests {
     fn a_batch_file_here_is_run_from_here() {
         let here = |n: &str| n.eq_ignore_ascii_case("t.bat") || n == "build.cmd";
         assert_eq!(f(&a(&["/c", "t.bat"]), here), Some(a(&["/c", ".\\t.bat"])));
-        assert_eq!(f(&a(&["/d", "/C", "T.BAT x y"]), here), Some(a(&["/d", "/C", ".\\T.BAT x y"])));
-        assert_eq!(f(&a(&["/c", "build.cmd", "release"]), here), Some(a(&["/c", ".\\build.cmd", "release"])));
-        assert_eq!(f(&a(&["/c", "other.bat"]), here), None, "not here: the PATH's");
-        assert_eq!(f(&a(&["/c", "git"]), |_| true), None, "no extension: the PATH's");
+        assert_eq!(
+            f(&a(&["/d", "/C", "T.BAT x y"]), here),
+            Some(a(&["/d", "/C", ".\\T.BAT x y"]))
+        );
+        assert_eq!(
+            f(&a(&["/c", "build.cmd", "release"]), here),
+            Some(a(&["/c", ".\\build.cmd", "release"]))
+        );
+        assert_eq!(
+            f(&a(&["/c", "other.bat"]), here),
+            None,
+            "not here: the PATH's"
+        );
+        assert_eq!(
+            f(&a(&["/c", "git"]), |_| true),
+            None,
+            "no extension: the PATH's"
+        );
         assert_eq!(f(&a(&["/c", ".\\t.bat"]), |_| true), None);
         assert_eq!(f(&a(&["/c", "sub\\t.bat"]), |_| true), None);
         assert_eq!(f(&a(&["/c", "echo t.bat"]), |_| true), None);
@@ -468,7 +520,9 @@ pub fn cmd_dev_null_redirects(text: &str) -> std::borrow::Cow<'_, str> {
             }
             out.push_str(&text[ws_start..i]);
             let rest = &text[i..];
-            let ends = |r: &str| r.is_empty() || r.starts_with([' ', '\t', '&', '|', ')', '<', '>', '\r', '\n']);
+            let ends = |r: &str| {
+                r.is_empty() || r.starts_with([' ', '\t', '&', '|', ')', '<', '>', '\r', '\n'])
+            };
             if rest.starts_with(TARGET) && ends(&rest[TARGET.len()..]) {
                 out.push_str("nul");
                 i += TARGET.len();
@@ -489,7 +543,10 @@ mod dev_null_tests {
 
     #[test]
     fn redirections_become_nul() {
-        assert_eq!(f(r#"call "C:\vs\vcvars64.bat" >/dev/null && cl x.c"#), r#"call "C:\vs\vcvars64.bat" >nul && cl x.c"#);
+        assert_eq!(
+            f(r#"call "C:\vs\vcvars64.bat" >/dev/null && cl x.c"#),
+            r#"call "C:\vs\vcvars64.bat" >nul && cl x.c"#
+        );
         assert_eq!(f("a 2>/dev/null"), "a 2>nul");
         assert_eq!(f("a > /dev/null 2>&1"), "a > nul 2>&1");
         assert_eq!(f("a >>/dev/null"), "a >>nul");
@@ -525,7 +582,13 @@ pub fn tool_pattern_args(tool: &str, args: &[String]) -> Vec<bool> {
         "grep" | "egrep" | "fgrep" | "sed" | "awk" | "gawk" => {
             let is_awk = tool.ends_with("awk");
             // Options whose value is the next argument; for -e that value is a pattern.
-            let pattern_opt = |a: &str| if is_awk { false } else { a == "-e" || a == "--regexp" || a == "--expression" };
+            let pattern_opt = |a: &str| {
+                if is_awk {
+                    false
+                } else {
+                    a == "-e" || a == "--regexp" || a == "--expression"
+                }
+            };
             let file_opt = |a: &str| a == "-f" || a == "--file";
             let valued = |a: &str| {
                 if is_awk {
@@ -533,7 +596,17 @@ pub fn tool_pattern_args(tool: &str, args: &[String]) -> Vec<bool> {
                 } else if tool == "sed" {
                     matches!(a, "-l")
                 } else {
-                    matches!(a, "-A" | "-B" | "-C" | "-m" | "-d" | "-D" | "--context" | "--max-count" | "--label")
+                    matches!(
+                        a,
+                        "-A" | "-B"
+                            | "-C"
+                            | "-m"
+                            | "-d"
+                            | "-D"
+                            | "--context"
+                            | "--max-count"
+                            | "--label"
+                    )
                 }
             };
             let explicit = args.iter().any(|a| {
@@ -571,7 +644,16 @@ pub fn tool_pattern_args(tool: &str, args: &[String]) -> Vec<bool> {
             for i in 1..args.len() {
                 out[i] = matches!(
                     args[i - 1].as_str(),
-                    "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-wholename" | "-iwholename" | "-lname" | "-ilname"
+                    "-name"
+                        | "-iname"
+                        | "-path"
+                        | "-ipath"
+                        | "-regex"
+                        | "-iregex"
+                        | "-wholename"
+                        | "-iwholename"
+                        | "-lname"
+                        | "-ilname"
                 );
             }
         }
@@ -585,22 +667,55 @@ mod pattern_arg_tests {
     use super::tool_pattern_args as pattern_args;
 
     fn patterns(tool: &str, args: &[&str]) -> Vec<bool> {
-        pattern_args(tool, &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        pattern_args(
+            tool,
+            &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>(),
+        )
     }
 
     #[test]
     fn scripts_and_patterns_are_not_paths() {
         assert_eq!(patterns("sed", &["/c/d", "/c/work/f.txt"]), [true, false]);
-        assert_eq!(patterns("sed", &["-i", "-e", "/c/d", "/c/work/f.txt"]), [false, false, true, false]);
-        assert_eq!(patterns("sed", &["-f", "/c/work/s.sed", "/c/work/f.txt"]), [false, false, false]);
-        assert_eq!(patterns("awk", &["/c/ {n++}", "/c/work/log"]), [true, false]);
-        assert_eq!(patterns("awk", &["-F", ":", "-v", "x=1", "/c/ {print}", "f"]), [false, false, false, false, true, false]);
-        assert_eq!(patterns("awk", &["-f", "/c/work/p.awk", "/c/work/log"]), [false, false, false]);
-        assert_eq!(patterns("grep", &["-n", "/c/", "/c/work/paths.txt"]), [false, true, false]);
-        assert_eq!(patterns("grep", &["-A", "2", "/c/", "f"]), [false, false, true, false]);
-        assert_eq!(patterns("grep", &["-e", "/c/", "-e", "/d/", "/c/work"]), [false, true, false, true, false]);
-        assert_eq!(patterns("grep", &["--", "-x", "/c/work"]), [false, true, false]);
-        assert_eq!(patterns("find", &["/c/work", "-path", "/c/work/*.txt"]), [false, false, true]);
+        assert_eq!(
+            patterns("sed", &["-i", "-e", "/c/d", "/c/work/f.txt"]),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            patterns("sed", &["-f", "/c/work/s.sed", "/c/work/f.txt"]),
+            [false, false, false]
+        );
+        assert_eq!(
+            patterns("awk", &["/c/ {n++}", "/c/work/log"]),
+            [true, false]
+        );
+        assert_eq!(
+            patterns("awk", &["-F", ":", "-v", "x=1", "/c/ {print}", "f"]),
+            [false, false, false, false, true, false]
+        );
+        assert_eq!(
+            patterns("awk", &["-f", "/c/work/p.awk", "/c/work/log"]),
+            [false, false, false]
+        );
+        assert_eq!(
+            patterns("grep", &["-n", "/c/", "/c/work/paths.txt"]),
+            [false, true, false]
+        );
+        assert_eq!(
+            patterns("grep", &["-A", "2", "/c/", "f"]),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            patterns("grep", &["-e", "/c/", "-e", "/d/", "/c/work"]),
+            [false, true, false, true, false]
+        );
+        assert_eq!(
+            patterns("grep", &["--", "-x", "/c/work"]),
+            [false, true, false]
+        );
+        assert_eq!(
+            patterns("find", &["/c/work", "-path", "/c/work/*.txt"]),
+            [false, false, true]
+        );
         assert_eq!(patterns("ls", &["/c/d"]), [false]);
     }
 }
@@ -620,9 +735,8 @@ pub enum NeedsPerson {
 pub fn needs_a_person(stem: &str) -> Option<NeedsPerson> {
     let stem = stem.to_ascii_lowercase();
     match stem.as_str() {
-        "vi" | "vim" | "nvim" | "view" | "vimdiff" | "gvim" | "nano" | "pico" | "emacs" | "micro" | "joe" | "ne" => {
-            Some(NeedsPerson::Editor)
-        }
+        "vi" | "vim" | "nvim" | "view" | "vimdiff" | "gvim" | "nano" | "pico" | "emacs"
+        | "micro" | "joe" | "ne" => Some(NeedsPerson::Editor),
         "more" | "less" | "most" => Some(NeedsPerson::Pager),
         _ => None,
     }

@@ -35,7 +35,10 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
 }
 
 fn load() -> Vec<Vector> {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/argv-test-vectors.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../spec/argv-test-vectors.json"
+    );
     let spec: Spec = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     spec.vectors
 }
@@ -49,7 +52,10 @@ fn encode(v: &Vector) -> Result<String, String> {
         let bytes: Vec<Vec<u8>> = argv
             .iter()
             .zip(hex)
-            .map(|(a, h)| h.as_deref().map(hex_to_bytes).unwrap_or_else(|| a.as_bytes().to_vec()))
+            .map(|(a, h)| {
+                h.as_deref()
+                    .map_or_else(|| a.as_bytes().to_vec(), hex_to_bytes)
+            })
             .collect();
         let refs: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
         return encode_exe_bytes(&refs).map_err(|e| e.to_string());
@@ -65,18 +71,30 @@ fn encode(v: &Vector) -> Result<String, String> {
 #[test]
 fn all_spec_vectors() {
     let vectors = load();
-    assert_eq!(vectors.len(), 59, "vector count changed; update this test deliberately");
+    assert_eq!(
+        vectors.len(),
+        59,
+        "vector count changed; update this test deliberately"
+    );
     let mut failures = Vec::new();
     for v in &vectors {
         let got = encode(v);
         let want = match (&v.expected_cmdline, &v.expected_error) {
             (Some(c), None) => Ok(c.clone()),
             (None, Some(e)) => Err(e.clone()),
-            _ => panic!("{}: needs exactly one of expected_cmdline/expected_error", v.name),
+            _ => panic!(
+                "{}: needs exactly one of expected_cmdline/expected_error",
+                v.name
+            ),
         };
         if got != want {
             failures.push(format!("{}:\n  want {want:?}\n  got  {got:?}", v.name));
         }
     }
-    assert!(failures.is_empty(), "{} vector(s) failed:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} vector(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

@@ -23,7 +23,7 @@ pub(crate) fn hint(args: &[String], var: impl Fn(&str) -> Option<String>) -> Opt
     }
     let found = cmd_construct(&script, &var)?;
     Some(format!(
-        "sill: the \"{event}\" script looks written for cmd.exe ({found}); it runs as bash \
+        "shill: the \"{event}\" script looks written for cmd.exe ({found}); it runs as bash \
          here, where that means something else. To run it with cmd.exe: \
          npm run {event} --script-shell cmd.exe"
     ))
@@ -64,7 +64,9 @@ fn cmd_construct(script: &str, var: &impl Fn(&str) -> Option<String>) -> Option<
 
 fn is_name(s: &str) -> bool {
     let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
@@ -78,9 +80,17 @@ mod tests {
             ("npm_lifecycle_script".to_owned(), script.to_owned()),
             ("OS".to_owned(), "Windows_NT".to_owned()),
         ];
-        vars.extend(extra.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        vars.extend(
+            extra
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
+        );
         let args = vec!["-c".to_owned(), c_arg.to_owned()];
-        hint(&args, |name| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()))
+        hint(&args, |name| {
+            vars.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        })
     }
 
     fn check(script: &str) -> Option<String> {
@@ -90,10 +100,22 @@ mod tests {
     #[test]
     fn cmd_constructs() {
         let h = check("set NODE_ENV=umd&& rollup -c").unwrap();
-        assert!(h.contains("`set NODE_ENV=umd`") && h.contains("npm run build --script-shell cmd.exe"), "{h}");
+        assert!(
+            h.starts_with("shill: ")
+                && h.contains("`set NODE_ENV=umd`")
+                && h.contains("npm run build --script-shell cmd.exe"),
+            "{h}"
+        );
         assert!(check("tsc && SET X=1 && node a.js").is_some());
-        assert!(check(r"node .\scripts\hello.js").is_none(), "only a leading path is a command");
-        assert!(check(r".\node_modules\.bin\electron js\electron.js").unwrap().contains(r"`.\node_modules\.bin\electron`"));
+        assert!(
+            check(r"node .\scripts\hello.js").is_none(),
+            "only a leading path is a command"
+        );
+        assert!(
+            check(r".\node_modules\.bin\electron js\electron.js")
+                .unwrap()
+                .contains(r"`.\node_modules\.bin\electron`")
+        );
         assert!(check(r"cd android && ..\gradlew build").is_some());
         assert!(check("echo %OS%").unwrap().contains("`%OS%`"));
     }

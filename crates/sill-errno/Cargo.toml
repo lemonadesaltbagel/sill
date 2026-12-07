@@ -5,3 +5,6 @@ description = "POSIX wording (strerror) for Windows system error codes"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[lints]
+workspace = true

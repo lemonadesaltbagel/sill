@@ -12,7 +12,9 @@ use common::stdout_of;
 #[test]
 fn large_heredoc_does_not_deadlock() {
     let body = format!("{}\n", "x".repeat(99)).repeat(2000); // 200,000 bytes
-    let script = format!("n=0; while IFS= read -r l; do n=$((n+${{#l}}+1)); done <<'EOF'\n{body}EOF\necho $n");
+    let script = format!(
+        "n=0; while IFS= read -r l; do n=$((n+${{#l}}+1)); done <<'EOF'\n{body}EOF\necho $n"
+    );
     assert_eq!(stdout_of(&script), "200000");
 }
 
@@ -32,7 +34,12 @@ fn heredoc_unread_body_does_not_hang() {
 
 #[test]
 fn small_heredoc_unchanged() {
-    assert_eq!(stdout_of("cat_like() { while IFS= read -r l; do echo \"[$l]\"; done; }; cat_like <<EOF\na b\n  c\nEOF"), "[a b]\n[  c]");
+    assert_eq!(
+        stdout_of(
+            "cat_like() { while IFS= read -r l; do echo \"[$l]\"; done; }; cat_like <<EOF\na b\n  c\nEOF"
+        ),
+        "[a b]\n[  c]"
+    );
 }
 
 // F2: $OSTYPE speaks the dialect harnesses check for (Claude Code: msys/cygwin/win32).
@@ -67,7 +74,7 @@ fn tmp_is_the_drive_root_tmp_directory() {
 fn tmp_file_is_shared_with_native_programs() {
     // The shell's redirect and a native program given the same /tmp path agree.
     let out = stdout_of(
-        "echo shared > /tmp/sill-tmp-share.txt && cmd.exe /d /c type '\\tmp\\sill-tmp-share.txt'",
+        "echo shared > /tmp/sill-tmp-share.txt && cmd.exe /d /c type '\\tmp\\sill-tmp-share.txt' && rm -f /tmp/sill-tmp-share.txt",
     );
     assert_eq!(out.replace('\r', "").trim(), "shared");
 }
@@ -82,7 +89,9 @@ fn msys_double_slash_switch_reaches_native_programs_as_single_slash() {
 #[test]
 #[cfg(windows)]
 fn redirect_into_msys_path() {
-    let out = stdout_of("echo hello > /tmp/sill-redirect-test.txt && read -r l < /tmp/sill-redirect-test.txt && echo $l");
+    let out = stdout_of(
+        "echo hello > /tmp/sill-redirect-test.txt && read -r l < /tmp/sill-redirect-test.txt && rm -f /tmp/sill-redirect-test.txt && echo $l",
+    );
     assert_eq!(out, "hello");
 }
 
@@ -95,7 +104,10 @@ fn pwd_and_oldpwd_use_forward_slashes() {
 
 #[test]
 fn ordinary_paths_unaffected() {
-    assert_eq!(stdout_of("d=$PWD; cd . && [ \"$PWD\" = \"$d\" ] && echo same"), "same");
+    assert_eq!(
+        stdout_of("d=$PWD; cd . && [ \"$PWD\" = \"$d\" ] && echo same"),
+        "same"
+    );
 }
 
 #[test]
@@ -147,7 +159,11 @@ fn ls_hides_dotfiles_like_gnu() {
 fn command_not_found_is_bash_shaped_and_plain() {
     let r = common::sill("nosuchcmd-xyz; echo \"rc=$?\"");
     assert_eq!(r.stdout.trim_end(), "rc=127");
-    assert!(!r.stderr.contains('\u{1b}'), "escape codes in captured stderr: {:?}", r.stderr);
+    assert!(
+        !r.stderr.contains('\u{1b}'),
+        "escape codes in captured stderr: {:?}",
+        r.stderr
+    );
     assert!(
         r.stderr.contains(": nosuchcmd-xyz: command not found"),
         "stderr: {:?}",
@@ -175,7 +191,10 @@ fn msys_drive_path_runs_as_a_command() {
 #[test]
 #[cfg(windows)]
 fn usr_bin_command_runs_the_command() {
-    assert_eq!(stdout_of("/usr/bin/echo usr-bin-ok; /bin/true && echo bin-ok"), "usr-bin-ok\nbin-ok");
+    assert_eq!(
+        stdout_of("/usr/bin/echo usr-bin-ok; /bin/true && echo bin-ok"),
+        "usr-bin-ok\nbin-ok"
+    );
 }
 
 #[test]
@@ -197,15 +216,25 @@ fn bundled_utility_accepts_msys_drive_paths() {
          ls -d \"/c/Program Files\"",
     );
     let lines: Vec<_> = out.lines().collect();
-    assert_eq!(lines.first().map(|l| l.to_lowercase()), Some("windows".into()), "{out}");
-    assert!(lines.get(1).is_some_and(|l| l.ends_with("Program Files")), "{out}");
+    assert_eq!(
+        lines.first().map(|l| l.to_lowercase()),
+        Some("windows".into()),
+        "{out}"
+    );
+    assert!(
+        lines.get(1).is_some_and(|l| l.ends_with("Program Files")),
+        "{out}"
+    );
 }
 
 #[test]
 #[cfg(windows)]
 fn command_v_prints_forward_slashes() {
     let out = stdout_of("command -v cmd");
-    assert!(!out.contains('\\') && out.to_lowercase().ends_with("cmd.exe"), "{out}");
+    assert!(
+        !out.contains('\\') && out.to_lowercase().ends_with("cmd.exe"),
+        "{out}"
+    );
 }
 
 // cmd.exe takes the text after /c nearly raw; CRT-style \" escaping broke the canonical
@@ -214,26 +243,31 @@ fn command_v_prints_forward_slashes() {
 #[test]
 #[cfg(windows)]
 fn cmd_c_runs_a_whole_command_string_verbatim() {
-    let dir = std::env::temp_dir().join("sill cmd test dir");
+    let dir = std::env::temp_dir().join(format!("sill cmd test dir {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // (cmd expands %VAR% when it parses the line, before `call` runs, so the batch file
     // reports for itself.)
     std::fs::write(dir.join("marker.bat"), "@echo from-bat\r\n").unwrap();
     let win = dir.to_string_lossy().replace('/', "\\");
-    let script = format!(
-        "cmd.exe /c 'call \"{win}\\marker.bat\" && cd /d \"{win}\" && echo ok'"
-    );
-    assert_eq!(stdout_of(&script).replace('\r', ""), "from-bat\nok");
+    let script = format!("cmd.exe /c 'call \"{win}\\marker.bat\" && cd /d \"{win}\" && echo ok'");
+    let out = stdout_of(&script).replace('\r', "");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, "from-bat\nok");
 }
 
 #[test]
 #[cfg(windows)]
 fn cmd_c_with_separate_words_quotes_spaced_ones() {
-    let dir = std::env::temp_dir().join("sill cmd words dir");
+    let dir = std::env::temp_dir().join(format!("sill cmd words dir {}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("marker.txt"), "x").unwrap();
     let win = dir.to_string_lossy().replace('/', "\\");
-    let out = stdout_of(&format!("cmd /d /c dir /b \"{win}\"; cmd.exe /d /c exit 3; echo rc=$?"));
+    let out = stdout_of(&format!(
+        "cmd /d /c dir /b \"{win}\"; cmd.exe /d /c exit 3; echo rc=$?"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.replace('\r', ""), "marker.txt\nrc=3");
 }
 
@@ -313,16 +347,29 @@ fn bash_on_path_is_sill_itself() {
         .replace('\\', "/")
         .to_lowercase();
     let out = stdout_of("command -v bash").to_lowercase();
-    assert!(out.starts_with(&exe_dir), "bash resolves to {out}, want under {exe_dir}");
+    assert!(
+        out.starts_with(&exe_dir),
+        "bash resolves to {out}, want under {exe_dir}"
+    );
 }
 
 #[test]
 #[cfg(windows)]
 fn env_defaults_are_set_but_user_values_win() {
-    let r = common::run(&["-c", "echo \"$PYTHONUTF8|$MSBUILDDISABLENODEREUSE|${FORCE_COLOR-unset}\""], None);
+    let r = common::run(
+        &[
+            "-c",
+            "echo \"$PYTHONUTF8|$MSBUILDDISABLENODEREUSE|${FORCE_COLOR-unset}\"",
+        ],
+        None,
+    );
     assert_eq!(r.stdout.trim(), "1|1|unset");
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_shill"));
-    let out = cmd.args(["-c", "echo $PYTHONUTF8"]).env("PYTHONUTF8", "0").output().unwrap();
+    let out = cmd
+        .args(["-c", "echo $PYTHONUTF8"])
+        .env("PYTHONUTF8", "0")
+        .output()
+        .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
 }
 
@@ -346,9 +393,15 @@ fn windows_variable_names_match_git_bash() {
         "for v in COMSPEC SYSTEMROOT WINDIR PROGRAMFILES SYSTEMDRIVE COMMONPROGRAMFILES; do \
          [ -n \"${!v}\" ] && printf '%s ' \"$v\"; done; echo \"${ComSpec-unset} ${ProgramData:+ProgramData}\"",
     );
-    assert_eq!(out, "COMSPEC SYSTEMROOT WINDIR PROGRAMFILES SYSTEMDRIVE COMMONPROGRAMFILES unset ProgramData");
+    assert_eq!(
+        out,
+        "COMSPEC SYSTEMROOT WINDIR PROGRAMFILES SYSTEMDRIVE COMMONPROGRAMFILES unset ProgramData"
+    );
     let native = stdout_of("cmd.exe /d /c 'echo %ComSpec%'");
-    assert!(native.to_lowercase().trim().ends_with("cmd.exe"), "{native}");
+    assert!(
+        native.to_lowercase().trim().ends_with("cmd.exe"),
+        "{native}"
+    );
 }
 
 // git prints non-ASCII paths as they are (core.quotepath off, via GIT_CONFIG_COUNT), unless
@@ -365,8 +418,16 @@ fn git_paths_are_utf8() {
     let r = common::run(&["-c", script], Some(&dir));
     assert_eq!(r.stdout.trim(), "中文.txt", "{}", r.stderr);
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_shill"));
-    let out = cmd.args(["-c", "git ls-files"]).current_dir(&dir).env("GIT_CONFIG_COUNT", "0").output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).contains("\\344"), "user's GIT_CONFIG_COUNT wins");
+    let out = cmd
+        .args(["-c", "git ls-files"])
+        .current_dir(&dir)
+        .env("GIT_CONFIG_COUNT", "0")
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("\\344"),
+        "user's GIT_CONFIG_COUNT wins"
+    );
 }
 
 // `>/dev/null` inside text for cmd.exe (Claude Code rewrites `>nul` that way, even inside
@@ -375,8 +436,14 @@ fn git_paths_are_utf8() {
 #[test]
 #[cfg(windows)]
 fn dev_null_redirection_inside_cmd_text() {
-    assert_eq!(stdout_of("cmd.exe /d /c 'echo hidden >/dev/null && echo shown'"), "shown");
-    assert_eq!(stdout_of("cmd.exe /d /c 'echo \">/dev/null\"'"), "\">/dev/null\"");
+    assert_eq!(
+        stdout_of("cmd.exe /d /c 'echo hidden >/dev/null && echo shown'"),
+        "shown"
+    );
+    assert_eq!(
+        stdout_of("cmd.exe /d /c 'echo \">/dev/null\"'"),
+        "\">/dev/null\""
+    );
 }
 
 // msvc-env: Visual Studio's build environment in the shell, cached across shells.
@@ -384,7 +451,9 @@ fn dev_null_redirection_inside_cmd_text() {
 #[test]
 #[cfg(windows)]
 fn msvc_env_builds_caches_and_hints() {
-    let vswhere = std::path::Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+    let vswhere = std::path::Path::new(
+        r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
+    );
     if !vswhere.is_file() {
         eprintln!("no Visual Studio; skipped");
         return;
@@ -392,29 +461,60 @@ fn msvc_env_builds_caches_and_hints() {
     let dir = std::env::temp_dir().join(format!("sill-msvc-env-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("hello.c"), "#include <stdio.h>\nint main(void){puts(\"hello from msvc\");return 0;}\n").unwrap();
+    std::fs::write(
+        dir.join("hello.c"),
+        "#include <stdio.h>\nint main(void){puts(\"hello from msvc\");return 0;}\n",
+    )
+    .unwrap();
 
     // vcvarsall can take most of a minute on a cold machine.
     let r = common::run_within(
-        &["-c", "msvc-env --refresh && cl /nologo hello.c /Fe:hello.exe >/dev/null && ./hello.exe"],
+        &[
+            "-c",
+            "msvc-env --refresh && cl /nologo hello.c /Fe:hello.exe >/dev/null && ./hello.exe",
+        ],
         Some(&dir),
         std::time::Duration::from_secs(90),
     );
     assert_eq!(r.stdout.trim(), "hello from msvc", "{}", r.stderr);
-    assert!(r.stderr.contains("msvc-env:") && r.stderr.contains("MSVC 14."), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("msvc-env:") && r.stderr.contains("MSVC 14."),
+        "{}",
+        r.stderr
+    );
 
     // The next shell uses the cache; running it twice adds nothing twice.
-    let r = common::run(&["-c", "msvc-env; a=$PATH; msvc-env; [ \"$a\" = \"$PATH\" ] && echo same; command -v cl"], Some(&dir));
+    let r = common::run(
+        &[
+            "-c",
+            "msvc-env; a=$PATH; msvc-env; [ \"$a\" = \"$PATH\" ] && echo same; command -v cl",
+        ],
+        Some(&dir),
+    );
     assert!(r.stderr.contains(", cached"), "{}", r.stderr);
-    assert!(r.stdout.starts_with("same\n") && r.stdout.to_lowercase().contains("cl.exe"), "{}", r.stdout);
+    assert!(
+        r.stdout.starts_with("same\n") && r.stdout.to_lowercase().contains("cl.exe"),
+        "{}",
+        r.stdout
+    );
 
     // (Shell only: the test binary has no bundled grep beside it.)
-    let r = common::run(&["-c", "n=0; while read -r l; do case $l in 'export PATH='*|'export INCLUDE='*) n=$((n+1));; esac; done < <(msvc-env --print 2>/dev/null); echo $n"], Some(&dir));
+    let r = common::run(
+        &[
+            "-c",
+            "n=0; while read -r l; do case $l in 'export PATH='*|'export INCLUDE='*) n=$((n+1));; esac; done < <(msvc-env --print 2>/dev/null); echo $n",
+        ],
+        Some(&dir),
+    );
     assert_eq!(r.stdout.trim(), "2");
 
     // Without it, `cl` not found says what to do.
     let r = common::run(&["-c", "cl /nologo hello.c"], Some(&dir));
-    assert!(r.stderr.contains("command not found") && r.stderr.contains("msvc-env"), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("command not found") && r.stderr.contains("msvc-env"),
+        "{}",
+        r.stderr
+    );
 }
 
 // `#!` scripts run by their interpreter, as on Linux and in Git Bash: ./build.sh, ./gradlew.
@@ -426,8 +526,16 @@ fn shebang_scripts_run() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("build.sh"), "#!/bin/sh\necho \"sh $0 $1\"\n").unwrap();
-    std::fs::write(dir.join("gradlew"), "#!/usr/bin/env bash\r\necho \"bash-noext ${BASH_VERSION:+bash}\"\r\n").unwrap();
-    std::fs::write(dir.join("tool.py"), "#!/usr/bin/env python3\nimport sys; print('py', sys.argv[1])\n").unwrap();
+    std::fs::write(
+        dir.join("gradlew"),
+        "#!/usr/bin/env bash\r\necho \"bash-noext ${BASH_VERSION:+bash}\"\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tool.py"),
+        "#!/usr/bin/env python3\nimport sys; print('py', sys.argv[1])\n",
+    )
+    .unwrap();
     std::fs::write(dir.join("bin/onpath"), "#!/bin/bash\necho on-path\n").unwrap();
     std::fs::write(dir.join("nobang"), "echo should-not-run\n").unwrap();
     std::fs::write(dir.join("bad"), "#!/usr/bin/env no-such-interpreter-xyz\n").unwrap();
@@ -435,14 +543,33 @@ fn shebang_scripts_run() {
                   command -v ./gradlew; ./nobang; echo rc=$?; ./bad; echo rc=$?";
     let r = common::run(&["-c", script], Some(&dir));
     let out: Vec<&str> = r.stdout.lines().collect();
-    assert_eq!(&out[..4], ["sh ./build.sh x", "bash-noext bash", "on-path", "x-ok"], "{}\n{}", r.stdout, r.stderr);
+    assert_eq!(
+        &out[..4],
+        ["sh ./build.sh x", "bash-noext bash", "on-path", "x-ok"],
+        "{}\n{}",
+        r.stdout,
+        r.stderr
+    );
     assert_eq!(out[4], "./gradlew");
     // No `#!`: not run (no execute bit to say otherwise), with what to do; a missing
     // interpreter says so.
     assert_eq!(&out[5..], ["rc=126", "rc=126"], "{}", r.stderr);
-    assert!(r.stderr.contains("no #! line") && r.stderr.contains("bash ./nobang"), "{}", r.stderr);
-    assert!(r.stderr.contains("no-such-interpreter-xyz: bad interpreter"), "{}", r.stderr);
-    if std::process::Command::new("python").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    assert!(
+        r.stderr.contains("no #! line") && r.stderr.contains("bash ./nobang"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("no-such-interpreter-xyz: bad interpreter"),
+        "{}",
+        r.stderr
+    );
+    if std::process::Command::new("python")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         let r = common::run(&["-c", "./tool.py arg"], Some(&dir));
         assert_eq!(r.stdout.trim(), "py arg", "{}", r.stderr);
     }
@@ -454,18 +581,35 @@ fn shebang_scripts_run() {
 #[test]
 #[cfg(windows)]
 fn store_python_stub_is_skipped() {
-    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
     let stub = std::path::Path::new(&local).join(r"Microsoft\WindowsApps\python3.exe");
     if !stub.metadata().is_ok_and(|m| m.len() == 0) {
         eprintln!("no Store python3 stub here; skipped");
         return;
     }
-    let r = common::run(&["-c", "type -a python3 python 2>&1; python3 --version"], None);
-    assert!(!r.stdout.to_lowercase().contains("windowsapps/python3"), "{}", r.stdout);
-    // One separator style in what `type` prints.
-    assert!(!r.stdout.lines().any(|l| l.contains('/') && l.contains('\\')), "{}", r.stdout);
+    let r = common::run(
+        &["-c", "type -a python3 python 2>&1; python3 --version"],
+        None,
+    );
     assert!(
-        r.stdout.contains("Python 3") || r.stderr.contains("python3: command not found (on Windows, Python 3 is `python`"),
+        !r.stdout.to_lowercase().contains("windowsapps/python3"),
+        "{}",
+        r.stdout
+    );
+    // One separator style in what `type` prints.
+    assert!(
+        !r.stdout
+            .lines()
+            .any(|l| l.contains('/') && l.contains('\\')),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout.contains("Python 3")
+            || r.stderr
+                .contains("python3: command not found (on Windows, Python 3 is `python`"),
         "{}\n{}",
         r.stdout,
         r.stderr
@@ -478,7 +622,11 @@ fn store_python_stub_is_skipped() {
 #[test]
 #[cfg(windows)]
 fn lsof_ports_and_files() {
-    if !std::process::Command::new("python").arg("--version").output().is_ok_and(|o| o.status.success()) {
+    if !std::process::Command::new("python")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
         eprintln!("no python; skipped");
         return;
     }
@@ -499,10 +647,18 @@ lsof -p 1; echo "unsupported: $?"
 "#;
     let r = common::run(&["-c", script], Some(&dir));
     let out = r.stdout.replace('\r', "");
-    assert!(out.contains("listen: python.exe 127.0.0.1:8799"), "{out}\n{}", r.stderr);
+    assert!(
+        out.contains("listen: python.exe 127.0.0.1:8799"),
+        "{out}\n{}",
+        r.stderr
+    );
     assert!(out.contains("file: python.exe"), "{out}\n{}", r.stderr);
     assert!(out.contains("after kill: 1"), "{out}");
-    assert!(out.contains("unsupported: 2") && r.stderr.contains("-p: not supported on Windows"), "{out}\n{}", r.stderr);
+    assert!(
+        out.contains("unsupported: 2") && r.stderr.contains("-p: not supported on Windows"),
+        "{out}\n{}",
+        r.stderr
+    );
 }
 
 // file: line endings, text or binary, what an executable is.
@@ -515,13 +671,35 @@ fn file_identifies_what_agents_ask_about() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.ini"), "[server]\r\nport=8080\r\n").unwrap();
     std::fs::write(dir.join("run.sh"), "#!/usr/bin/env bash\necho hi\n").unwrap();
-    let r = common::run(&["-c", "file app.ini run.sh; file -b C:/Windows/System32/cmd.exe; file -i app.ini; file nope; echo rc=$?"], Some(&dir));
+    let r = common::run(
+        &[
+            "-c",
+            "file app.ini run.sh; file -b C:/Windows/System32/cmd.exe; file -i app.ini; file nope; echo rc=$?",
+        ],
+        Some(&dir),
+    );
     let out = r.stdout.replace('\r', "");
-    assert!(out.contains("app.ini: ASCII text, with CRLF line terminators"), "{out}");
-    assert!(out.contains("run.sh:  Bourne-Again shell script, ASCII text executable"), "{out}");
-    assert!(out.contains("PE32+ executable (console) x86-64, for MS Windows"), "{out}");
-    assert!(out.contains("app.ini: text/plain; charset=us-ascii"), "{out}");
-    assert!(out.contains("nope: cannot open `nope' (No such file or directory)") && out.ends_with("rc=1\n"), "{out}");
+    assert!(
+        out.contains("app.ini: ASCII text, with CRLF line terminators"),
+        "{out}"
+    );
+    assert!(
+        out.contains("run.sh:  Bourne-Again shell script, ASCII text executable"),
+        "{out}"
+    );
+    assert!(
+        out.contains("PE32+ executable (console) x86-64, for MS Windows"),
+        "{out}"
+    );
+    assert!(
+        out.contains("app.ini: text/plain; charset=us-ascii"),
+        "{out}"
+    );
+    assert!(
+        out.contains("nope: cannot open `nope' (No such file or directory)")
+            && out.ends_with("rc=1\n"),
+        "{out}"
+    );
 }
 
 // ps / pgrep / pkill / killall, cygpath, nohup: the Linux and Git Bash habits for
@@ -546,10 +724,20 @@ cygpath -w /c/Windows/System32; cygpath -u 'C:\Program Files\Git'; cygpath -m /c
     let r = common::run(&["-c", script], Some(&dir));
     let out = r.stdout.replace('\r', "");
     for want in [
-        "pgrep: 1", "ps-aux-pid-ok", "pkill: 0", "after: 1",
-        "no-such-process-xyz: no process found", "killall-none: 1",
-        "C:\\Windows\\System32", "/c/Program Files/Git", "C:/x/y",
+        "pgrep: 1",
+        "ps-aux-pid-ok",
+        "pkill: 0",
+        "after: 1",
+        "no-such-process-xyz: no process found",
+        "killall-none: 1",
+        "C:\\Windows\\System32",
+        "/c/Program Files/Git",
+        "C:/x/y",
     ] {
-        assert!(out.contains(want), "missing {want:?} in:\n{out}\n{}", r.stderr);
+        assert!(
+            out.contains(want),
+            "missing {want:?} in:\n{out}\n{}",
+            r.stderr
+        );
     }
 }

@@ -12,7 +12,20 @@ publish = false
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-windows-sys = "0.60"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+assigning_clones = "warn"
+borrow_as_ptr = "warn"
+dbg_macro = "warn"
+format_push_string = "warn"
+map_unwrap_or = "warn"
+needless_pass_by_value = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 # sill: findutils with `-exec` paths in `/` form on Windows (third_party/findutils).
 [patch.crates-io]

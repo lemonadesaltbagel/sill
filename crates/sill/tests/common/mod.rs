@@ -27,7 +27,14 @@ pub fn sill(script: &str) -> Run {
         script.len()
     ));
     std::fs::write(&path, script).expect("write script file");
-    let r = run(&["--norc", "--noprofile", path.to_str().expect("utf-8 temp path")], None);
+    let r = run(
+        &[
+            "--norc",
+            "--noprofile",
+            path.to_str().expect("utf-8 temp path"),
+        ],
+        None,
+    );
     let _ = std::fs::remove_file(&path);
     r
 }
@@ -70,7 +77,10 @@ pub fn run_within(args: &[&str], cwd: Option<&std::path::Path>, timeout: Duratio
         }
         if start.elapsed() > timeout {
             let _ = child.kill();
-            panic!("sill timed out after {timeout:?} running: {}", &script[..script.len().min(200)]);
+            panic!(
+                "sill timed out after {timeout:?} running: {}",
+                &script[..script.len().min(200)]
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -86,4 +96,3 @@ pub fn stdout_of(script: &str) -> String {
     assert_eq!(r.code, Some(0), "script failed; stderr: {}", r.stderr);
     r.stdout.trim_end_matches(['\r', '\n']).to_owned()
 }
-

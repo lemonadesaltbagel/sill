@@ -48,7 +48,7 @@ jobs:
             gnu/*.exe
 
   windows:
-    name: sill on Windows (tests, package, distribution checks)
+    name: shill on Windows (tests, package, distribution checks)
     needs: tools
     runs-on: windows-2025
     timeout-minutes: 150
@@ -58,6 +58,10 @@ jobs:
           persist-credentials: false
       - name: Toolchain (rust-toolchain.toml)
         run: rustup toolchain install --profile minimal
+      - name: Formatting and Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
       - name: shill's tests
         run: cargo test --release -p shill -p sill-winargs -p sill-errno
       - name: Unit tests of the Windows layer
@@ -70,6 +74,15 @@ jobs:
       - name: Package
         shell: pwsh
         run: pwsh scripts/package-windows.ps1 -Release target\release -Out dist -Busybox "$env:RUNNER_TEMP\tools\busybox.exe" -GnuTools "$env:RUNNER_TEMP\tools\gnu"
+      - name: Installer check (shill-windows-x64.zip)
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "shill-install-check"
+          pwsh scripts/install-windows.ps1 -Zip dist\shill-windows-x64.zip -Destination $dest
+          & (Join-Path $dest "bash.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "installed bash.exe failed" }
+          & (Join-Path $dest "shill.exe") --version
+          if ($LASTEXITCODE -ne 0) { throw "installed shill.exe failed" }
       - name: Distribution checks (no Git on PATH)
         shell: pwsh
         run: |

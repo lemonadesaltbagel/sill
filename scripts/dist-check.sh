@@ -94,6 +94,6 @@ check "OSTYPE" "msys" "$OSTYPE"
 check "uname -s (as Git Bash: MINGW64_NT-<version>)" "MINGW64_NT" "$(uname -s | cut -d- -f1)"
 check "uname -o" "Msys" "$(uname -o)"
 
-cd / && rm -rf "$work"
+cd / && rm -rf "$work" "$win" /tmp/sill-dist-share.txt
 echo "dist-check: $fails failure(s)"
 [[ $fails -eq 0 ]]

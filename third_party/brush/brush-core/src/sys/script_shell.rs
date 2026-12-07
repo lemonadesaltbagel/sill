@@ -46,7 +46,11 @@ pub(crate) fn add_defaults<S: AsRef<str>>(
     if !starts_package_manager {
         return;
     }
-    if get(env, "SILL_NO_ENV_DEFAULTS").is_some_and(|v| !v.is_empty() && v != "0") {
+    let no_defaults = get(env, "SHILL_NO_ENV_DEFAULTS")
+        .filter(|v| !v.is_empty())
+        .or_else(|| get(env, "SILL_NO_ENV_DEFAULTS").filter(|v| !v.is_empty()))
+        .is_some_and(|v| v != "0");
+    if no_defaults {
         return;
     }
     let Some(shell) = own_path() else { return };
@@ -326,9 +330,15 @@ mod tests {
     #[test]
     fn opt_out() {
         let root = dir();
-        let mut e = isolated(&root, &[("SILL_NO_ENV_DEFAULTS", "1")]);
-        add_defaults(&npm(&root), NO_ARGS, &root, &mut e);
-        assert_eq!(get(&e, NPM_VAR), None);
+        for env in [
+            vec![("SILL_NO_ENV_DEFAULTS", "1")],
+            vec![("SHILL_NO_ENV_DEFAULTS", "1")],
+            vec![("SHILL_NO_ENV_DEFAULTS", ""), ("SILL_NO_ENV_DEFAULTS", "1")],
+        ] {
+            let mut e = isolated(&root, &env);
+            add_defaults(&npm(&root), NO_ARGS, &root, &mut e);
+            assert_eq!(get(&e, NPM_VAR), None, "{env:?}");
+        }
     }
 
     #[test]

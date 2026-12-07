@@ -1,6 +1,6 @@
-# sill
+# shill
 
-**Bash for coding agents on native Windows.** sill is a drop-in `bash.exe`: a Bash interpreter (a fork of [brush](https://github.com/reubeno/brush)) with a Windows adapter built for the way agents run commands. It needs no Git, MSYS2 or WSL. Point Claude Code, opencode or Codex at it, or add it to Codex CLI or Gemini CLI as an MCP server, and the agent's shell commands behave the way the model expects from Linux, on Windows' own programs and files.
+**Agent-first Bash runtime for native Windows** (fork of [sill](https://github.com/lemonadesaltbagel/sill) / [brush](https://github.com/reubeno/brush)). shill is a drop-in `bash.exe` with a native Windows adapter and an enhanced MCP server built for the way coding agents run commands. It needs no Git, MSYS2 or WSL. Point Claude Code, opencode or Codex at it, or add it to Codex CLI, Gemini CLI or Antigravity as an MCP server, and the agent's shell commands behave the way the model expects from Linux, on Windows' own programs and files.
 
 ## Why
 
@@ -94,55 +94,50 @@ Runs that say nothing about the shell aren't counted: where the model's API fail
 
 ## Install
 
-With [Scoop](https://scoop.sh):
+With the installer script:
 
-    scoop bucket add sill https://github.com/lemonadesaltbagel/scoop-sill
-    scoop install sill/sill
-
-This puts `sill` on PATH. The drop-in `bash.exe` is `~\scoop\apps\sill\current\bash.exe`; see [With an agent harness](#with-an-agent-harness).
-
-Or with the installer script:
-
-1. Download `sill-windows-x64.zip` and `install-windows.ps1` from the [latest release](../../releases/latest).
+1. Download `shill-windows-x64.zip` and `install-windows.ps1` from the [latest release](../../releases/latest).
 2. In PowerShell, run:
 
-       powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Zip sill-windows-x64.zip -AddToPath -ClaudeCode
+       powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Zip shill-windows-x64.zip -AddToPath -ClaudeCode
 
-The installer unpacks to `%LOCALAPPDATA%\Programs\sill`. The options:
-- `-AddToPath` puts sill on your user PATH.
-- `-ClaudeCode` points Claude Code's Bash tool at sill, in `~\.claude\settings.json`. Your other settings are kept, and the old file is saved as `settings.json.bak`.
-- `-Mcp codex,gemini,claude` adds sill's MCP server to any of these:
+The installer unpacks to `%LOCALAPPDATA%\Programs\shill` and links `shill.exe` to `bash.exe`. The options:
+- `-AddToPath` puts shill on your user PATH.
+- `-ClaudeCode` points Claude Code's Bash tool at shill, in `~\.claude\settings.json`. Your other settings are kept, and the old file is saved as `settings.json.bak`.
+- `-Mcp codex,gemini,claude` adds shill's MCP server to any of these:
   - Codex CLI (`~\.codex\config.toml`);
   - Gemini CLI (`~\.gemini\settings.json`);
   - Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`).
 
   Each is merged with what's there, and the old file is saved as `.bak`. Approvals stay as you've set them in the client.
 
-The installer changes nothing else. sill itself creates one folder: `\tmp` on the current drive, for `/tmp` (see [Known limits](#known-limits)).
+The installer changes nothing else. shill itself creates one folder: `\tmp` on the current drive, for `/tmp` (see [Known limits](#known-limits)).
 
 ### With an agent harness
 
 | harness | how |
 |---|---|
-| Claude Code | `CLAUDE_CODE_GIT_BASH_PATH` = `...\sill\bash.exe` (what `-ClaudeCode` sets) |
-| opencode | `SHELL` = `...\sill\bash.exe` |
+| Claude Code | `CLAUDE_CODE_GIT_BASH_PATH` = `...\shill\bash.exe` (what `-ClaudeCode` sets) |
+| opencode | `SHELL` = `...\shill\bash.exe` |
 | Codex CLI, Gemini CLI, Claude Desktop | As an MCP server: `-Mcp codex,gemini,claude` |
-| any MCP client | Command `...\sill\bash.exe`, arguments `--mcp` (stdio). Allow tool calls up to 11 minutes |
+| any MCP client | Command `...\shill\bash.exe`, arguments `--mcp` (stdio). Allow tool calls up to 11 minutes |
+| Antigravity lifecycle hooks | `shill.exe --hook pre-invocation` and `shill.exe --hook stop` |
 
 A harness that can only start programs from Windows PowerShell 5.1 should use the MCP server or a script file (`bash.exe script.sh`), not `bash.exe -c '...'` with quotes in the command: PowerShell 5.1 drops the inner double quotes when it builds the command line, so `& bash.exe -c 'printf "[%s]\n" "a b"'` prints `[a]n`.
 
 ### The MCP server
 
-`bash.exe --mcp` gives the model three tools:
-- `bash` runs a command and returns its stdout, stderr and exit code. The working directory, exported variables, functions, aliases and options carry over to the next call (not `set -e`, and not unexported variables), however the command ends, its own `trap ... EXIT` included. A timeout (default 2 minutes, at most 10) ends the command and every program it started. With `run_in_background`, it starts a server or watcher and returns a job id at once.
+`bash.exe --mcp` gives the model four tools:
+- `bash` runs a command and returns its stdout, stderr and exit code. The working directory, exported variables, functions, aliases and options carry over to the next call (not `set -e`, and not unexported variables), however the command ends, its own `trap ... EXIT` included. Long-running commands automatically move to the background after `wait_ms` (default 2 minutes, max 10) instead of being killed; pass an explicit `timeout_ms` to enforce a hard kill limit. With `run_in_background`, it starts a job immediately (set `is_daemon: true` for servers/watchers that should not block `bash_wait` or stop hooks).
+- `bash_wait` waits for one, several, or all active non-daemon background jobs (`mode`: `"any"` or `"all"`) with event-driven wakeups and MCP `notifications/progress` heartbeats.
 - `bash_output` reads a background job's new output.
 - `bash_kill` stops a background job and everything it started.
 
 Commands run one at a time. Calls a client makes in parallel run in no set order, so a `cd` or `export` in one of them may or may not be in effect for the other; chain commands that depend on each other in one call.
 
-Each command runs in a fresh sill process, inside a Job Object it joins before it starts. So a crash or a hang can't take the server down, and a timeout or `bash_kill` ends every program the command started. Programs a command leaves running become a background job: the result says so, `bash_output` and `bash_kill` work on them, and they end with the session.
+Each command runs in a fresh shill process, inside a Job Object it joins before it starts. So a crash or a hang can't take the server down, and a timeout or `bash_kill` ends every program the command started. Programs a command leaves running become a background job: the result says so, `bash_wait`, `bash_output` and `bash_kill` work on them, and they end with the session.
 
-The first command runs in the project the client names (its MCP roots), if it offers one. Otherwise it runs where the client started the server, or in your home folder when that's the client's own install folder (as Claude Desktop does). `SILL_MCP_ROOT` sets it explicitly.
+The first command runs in the project the client names (its MCP roots), if it offers one. Otherwise it runs where the client started the server, or in your home folder when that's the client's own install folder (as Claude Desktop does). `SHILL_MCP_ROOT` (or legacy `SILL_MCP_ROOT`) sets it explicitly.
 
 Output is read as UTF-8; a line that isn't is read in the system's ANSI code page (GBK on Chinese Windows), which some programs write into a pipe whatever the console's is. Java does so since JDK 18, and loses what that code page can't hold (Chinese comes out as `??` on English Windows), so the server sets `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for its commands, and leaves out the `Picked up JAVA_TOOL_OPTIONS` note each JVM prints for it. A value of your own (even an empty one) is kept.
 
@@ -187,12 +182,17 @@ A value you've already set is kept. All of these are visible with `env`.
 
 ### Settings
 
+All `SHILL_*` variables also accept their legacy `SILL_*` equivalents when the `SHILL_*` variable is unset or empty.
+
 | variable | effect |
 |---|---|
-| `SILL_NO_ENV_DEFAULTS=1` | Turns the defaults above off, and English for sill's own messages too |
-| `LANG`, `LC_ALL`, `LC_MESSAGES` | A language other than English keeps sill's own messages in it |
-| `SILL_CONSOLE_CP` | The code page of the invisible console (default 65001, UTF-8) |
-| `SILL_TRACE=<file>` | Appends each invocation's arguments and working directory to the file, one JSON line each |
+| `SHILL_NO_ENV_DEFAULTS=1` | Turns the defaults above off, including package-manager script-shell injection and English for shill's own messages |
+| `SHILL_NO_TOOLS=1` | Stops shill from putting its bundled `tools\` directory on `PATH` |
+| `SHILL_MCP_ROOT=<dir>` | Overrides the MCP server's starting working directory |
+| `SHILL_EVENTS_DIR=<dir>` | Overrides the background job event spool directory used by `--hook` |
+| `LANG`, `LC_ALL`, `LC_MESSAGES` | A language other than English keeps shill's own messages in it |
+| `SHILL_CONSOLE_CP` | The code page of the invisible console (default 65001, UTF-8) |
+| `SHILL_TRACE=<file>` | Appends each invocation's arguments and working directory to the file, one JSON line each |
 
 ## Known limits
 
@@ -212,9 +212,9 @@ A value you've already set is kept. All of these are visible with `env`.
 
 You need a Windows machine with Rust (the version in `rust-toolchain.toml`) and Visual Studio's C++ tools:
 
-    cargo build --release -p sill
+    cargo build --release -p shill
 
-This gives `target\release\bash.exe`. The bundled tools are cross-built on Linux with mingw-w64:
+This gives `target\release\bash.exe` and `target\release\shill.exe`. The bundled tools are cross-built on Linux with mingw-w64:
 - `scripts/build-busybox.sh`
 - `scripts/build-gnu-tools.sh`
 - `scripts/fetch-tools.sh` (pinned and checksummed)
@@ -225,11 +225,11 @@ This gives `target\release\bash.exe`. The bundled tools are cross-built on Linux
 
 | path | what |
 |---|---|
-| `crates/sill` | The app: `bash.exe` and `sill.exe`, the console and environment setup, the MCP server (`src/mcp.rs`), and the tests that replay Claude Code's shell contract |
+| `crates/sill` | The `shill` package (`bash.exe` and `shill.exe`), console and environment setup, MCP server (`src/mcp.rs`), lifecycle hooks (`src/hooks.rs`), and integration tests |
 | `crates/sill-winargs` | argv to Windows command line, checked against `spec/argv-test-vectors.json` |
 | `crates/sill-errno` | POSIX wording for Windows error codes |
-| `third_party/brush` | The Bash interpreter, vendored; sill's changes are marked `sill:` |
-| `third_party/findutils`, `third_party/uucore` | uutils crates, vendored for small changes, marked `sill:` |
+| `third_party/brush` | The Bash interpreter, vendored; sill/shill's changes are marked `sill:` |
+| `third_party/findutils`, `third_party/uucore`, `third_party/uu_ls` | uutils crates, vendored for small changes, marked `sill:` |
 | `third_party/gnu-tools`, `third_party/busybox-w32` | What the GNU and busybox builds add: a UTF-8 manifest, the args-file shim, a sed patch |
 | `scripts/` | Building the tools, packaging, installing, and checking the distribution |
 

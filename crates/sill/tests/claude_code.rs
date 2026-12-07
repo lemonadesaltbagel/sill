@@ -31,7 +31,10 @@ fn cc_path(p: &Path) -> String {
 
 /// Claude Code's `So()` quoting: bare if `[A-Za-z0-9_./:=@+,-]+`, else single-quoted.
 fn cc_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@+,-".contains(c)) {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:=@+,-".contains(c))
+    {
         s.to_owned()
     } else {
         format!("'{}'", s.replace('\'', r#"'"'"'"#))
@@ -62,9 +65,19 @@ fn version_answers_with_status_zero() {
 #[test]
 fn dash_c_then_dash_l_takes_the_first_non_option_as_the_command() {
     // getSpawnArgs: ["-c", ...(snapshot ? [] : ["-l"]), cmd]
-    for args in [&["-c", "-l", "echo ok"][..], &["-lc", "echo ok"], &["-l", "-c", "echo ok"], &["-c", "echo ok"]] {
+    for args in [
+        &["-c", "-l", "echo ok"][..],
+        &["-lc", "echo ok"],
+        &["-l", "-c", "echo ok"],
+        &["-c", "echo ok"],
+    ] {
         let r = run(args, None);
-        assert_eq!((r.code, r.stdout.trim()), (Some(0), "ok"), "{args:?}: {}", r.stderr);
+        assert_eq!(
+            (r.code, r.stdout.trim()),
+            (Some(0), "ok"),
+            "{args:?}: {}",
+            r.stderr
+        );
     }
 }
 
@@ -81,7 +94,10 @@ fn path_probe_is_posix_style() {
     let r = run(&["-lc", "echo \"$PATH\""], None);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     let last = r.stdout.trim_end().lines().last().unwrap_or_default();
-    assert!(last.starts_with('/') && !last.contains(';'), "PATH probe rejected: {last}");
+    assert!(
+        last.starts_with('/') && !last.contains(';'),
+        "PATH probe rejected: {last}"
+    );
 }
 
 #[test]
@@ -97,10 +113,18 @@ fn appended_posix_path_entry_is_searched_and_children_get_windows_form() {
     let mut lines = out.lines();
     assert_eq!(lines.next(), Some("probe-found"));
     let child_path = lines.next().unwrap_or_default();
-    assert!(child_path.contains(';'), "child PATH not in Windows form: {child_path}");
-    assert!(!child_path.contains(":/"), "POSIX entry leaked to child: {child_path}");
     assert!(
-        child_path.to_lowercase().contains(&tools.to_string_lossy().to_lowercase()),
+        child_path.contains(';'),
+        "child PATH not in Windows form: {child_path}"
+    );
+    assert!(
+        !child_path.contains(":/"),
+        "POSIX entry leaked to child: {child_path}"
+    );
+    assert!(
+        child_path
+            .to_lowercase()
+            .contains(&tools.to_string_lossy().to_lowercase()),
         "appended dir missing from child PATH: {child_path}"
     );
 }
@@ -135,15 +159,24 @@ builtin printf 'export PATH=%q\n' "$__cc_path" >> "$SNAPSHOT_FILE""##,
     let r = run(&["-c", "-l", &make], None);
     assert_eq!(r.code, Some(0), "snapshot creation failed: {}", r.stderr);
 
-    let use_it = format!("source {} && myfn x && ll && echo \"$PATH\"", cc_quote(&cc_path(&snap)));
+    let use_it = format!(
+        "source {} && myfn x && ll && echo \"$PATH\"",
+        cc_quote(&cc_path(&snap))
+    );
     let out = stdout_of(&use_it);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.first().copied(), Some("fn ok: x"), "{out}");
     assert_eq!(lines.get(1).copied(), Some("alias ok"), "{out}");
     let path = lines.get(2).copied().unwrap_or_default();
-    assert!(path.ends_with(&cc_path(&plugin)), "plugin dir not last in PATH: {path}");
+    assert!(
+        path.ends_with(&cc_path(&plugin)),
+        "plugin dir not last in PATH: {path}"
+    );
     if cfg!(windows) {
-        assert!(!path.contains(';'), "Windows separator leaked into snapshot PATH: {path}");
+        assert!(
+            !path.contains(';'),
+            "Windows separator leaked into snapshot PATH: {path}"
+        );
     }
 }
 
@@ -152,7 +185,11 @@ fn command_wrapper_runs_and_reports_cwd() {
     let dir = scratch_dir("wrap");
     std::fs::create_dir_all(dir.join("sub dir")).unwrap();
     let snap = dir.join("snapshot.sh");
-    std::fs::write(&snap, "export CC_SNAP_VAR=from-snapshot\nccfn() { echo \"ccfn $*\"; }\n").unwrap();
+    std::fs::write(
+        &snap,
+        "export CC_SNAP_VAR=from-snapshot\nccfn() { echo \"ccfn $*\"; }\n",
+    )
+    .unwrap();
     let cwd_file = dir.join("claude-1a2b-cwd");
     let model = "echo \"$CC_SNAP_VAR\"; ccfn 'it''s'; cd 'sub dir' && printf '%s\\n' \"a\\\\b\"";
     let wrapper = cc_wrapper(&snap, model, &cwd_file);
@@ -165,8 +202,15 @@ fn command_wrapper_runs_and_reports_cwd() {
     let reported = reported.trim_end();
     assert!(reported.ends_with("/sub dir"), "cwd file: {reported}");
     if cfg!(windows) {
-        assert!(!reported.contains('\\'), "cwd file must use / (and no \\\\?\\): {reported}");
-        assert_eq!(reported.as_bytes().get(1), Some(&b':'), "cwd file: {reported}");
+        assert!(
+            !reported.contains('\\'),
+            "cwd file must use / (and no \\\\?\\): {reported}"
+        );
+        assert_eq!(
+            reported.as_bytes().get(1),
+            Some(&b':'),
+            "cwd file: {reported}"
+        );
     }
 }
 
@@ -174,9 +218,16 @@ fn command_wrapper_runs_and_reports_cwd() {
 #[cfg(windows)]
 fn dev_null_never_creates_a_nul_file() {
     let dir = scratch_dir("nul");
-    let r = run(&["-c", "echo hi > /dev/null; echo err 2>/dev/null >&2; true"], Some(&dir));
+    let r = run(
+        &["-c", "echo hi > /dev/null; echo err 2>/dev/null >&2; true"],
+        Some(&dir),
+    );
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let names: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name())
+        .collect();
     assert!(names.is_empty(), "stray files: {names:?}");
 }
 
@@ -190,7 +241,11 @@ fn detached_start_gets_one_shared_invisible_console() {
     use std::os::windows::process::CommandExt as _;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bash"))
-        .args(["-c", "-l", "echo own-output; chcp.com 1252 >/dev/null; chcp.com"])
+        .args([
+            "-c",
+            "-l",
+            "echo own-output; chcp.com 1252 >/dev/null; chcp.com",
+        ])
         .creation_flags(DETACHED_PROCESS)
         .stdin(std::process::Stdio::null())
         .output()
@@ -213,15 +268,26 @@ fn detached_console_is_utf8() {
         cmd.args(["-c", "-l", script])
             .creation_flags(DETACHED_PROCESS)
             .stdin(std::process::Stdio::null())
+            .env_remove("SHILL_CONSOLE_CP")
             .env_remove("SILL_CONSOLE_CP");
         if let Some((k, v)) = extra {
             cmd.env(k, v);
         }
         let out = cmd.output().expect("run sill");
-        (String::from_utf8(out.stdout).expect("UTF-8 stdout"), String::from_utf8_lossy(&out.stderr).into_owned())
+        (
+            String::from_utf8(out.stdout).expect("UTF-8 stdout"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     };
     let (out, _) = run(None, "chcp.com; cmd.exe /d /c 'echo 中文 Русский 😀'");
-    assert!(out.lines().next().unwrap_or("").trim_end().ends_with("65001"), "{out:?}");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .ends_with("65001"),
+        "{out:?}"
+    );
     assert!(out.contains("中文 Русский 😀"), "{out:?}");
     let (out, _) = run(None, "cmd.exe /d /c nosuchcommand_xyz 2>&1");
     assert!(out.contains("is not recognized"), "{out:?}");
@@ -241,6 +307,7 @@ fn windowless_console_is_utf8() {
         cmd.args(["-c", "-l", "chcp.com; cmd.exe /d /c 'echo 中文 Русский 😀'"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
+            .env_remove("SHILL_CONSOLE_CP")
             .env_remove("SILL_CONSOLE_CP");
         if let Some(cp) = cp {
             cmd.env("SILL_CONSOLE_CP", cp);
@@ -248,10 +315,20 @@ fn windowless_console_is_utf8() {
         String::from_utf8_lossy(&cmd.output().expect("run sill").stdout).into_owned()
     };
     let out = run(None);
-    assert!(out.lines().next().unwrap_or("").trim_end().ends_with("65001"), "{out:?}");
+    assert!(
+        out.lines()
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .ends_with("65001"),
+        "{out:?}"
+    );
     assert!(out.contains("中文 Русский 😀"), "{out:?}");
     let out = run(Some("437"));
-    assert!(out.lines().next().unwrap_or("").trim_end().ends_with("437"), "{out:?}");
+    assert!(
+        out.lines().next().unwrap_or("").trim_end().ends_with("437"),
+        "{out:?}"
+    );
 }
 
 /// Before Windows 11 24H2 there's no AllocConsoleWithOptions; sill attaches to a helper's
@@ -263,9 +340,15 @@ fn detached_console_fallback_for_older_windows() {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     let t0 = std::time::Instant::now();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_bash"))
-        .args(["-c", "-l", "echo own-output; chcp.com; cmd.exe /d /c 'echo 中文 😀'"])
+        .args([
+            "-c",
+            "-l",
+            "echo own-output; chcp.com; cmd.exe /d /c 'echo 中文 😀'",
+        ])
         .creation_flags(DETACHED_PROCESS)
         .env("SILL_CONSOLE_FALLBACK", "1")
+        .env_remove("SHILL_CONSOLE_FALLBACK")
+        .env_remove("SHILL_CONSOLE_CP")
         .env_remove("SILL_CONSOLE_CP")
         .stdin(std::process::Stdio::null())
         .output()
@@ -273,7 +356,12 @@ fn detached_console_fallback_for_older_windows() {
     let text = String::from_utf8(out.stdout).expect("UTF-8 stdout");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.first().copied(), Some("own-output"), "{text:?}");
-    assert!(lines.get(1).is_some_and(|l| l.trim_end().ends_with("65001")), "{text:?}");
+    assert!(
+        lines
+            .get(1)
+            .is_some_and(|l| l.trim_end().ends_with("65001")),
+        "{text:?}"
+    );
     assert!(text.contains("中文 😀"), "{text:?}");
     assert!(t0.elapsed() < std::time::Duration::from_secs(10));
 }
@@ -288,7 +376,11 @@ fn background_job_does_not_hold_the_harness_pipe() {
     std::fs::create_dir_all(&dir).unwrap();
     let t0 = std::time::Instant::now();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bash"))
-        .args(["-c", "-l", "ping -n 9 127.0.0.1 > bg.log 2>&1 & echo started"])
+        .args([
+            "-c",
+            "-l",
+            "ping -n 9 127.0.0.1 > bg.log 2>&1 & echo started",
+        ])
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -296,10 +388,20 @@ fn background_job_does_not_hold_the_harness_pipe() {
         .spawn()
         .expect("run sill");
     let mut out = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
     let eof = t0.elapsed();
     let _ = child.wait();
     assert_eq!(out.trim(), "started");
-    assert!(eof < std::time::Duration::from_secs(4), "pipe closed only after {eof:?}");
-    let _ = std::process::Command::new("taskkill").args(["/F", "/IM", "PING.EXE"]).output();
+    assert!(
+        eof < std::time::Duration::from_secs(4),
+        "pipe closed only after {eof:?}"
+    );
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", "PING.EXE"])
+        .output();
 }

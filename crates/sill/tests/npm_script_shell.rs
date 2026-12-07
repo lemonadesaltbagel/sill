@@ -13,7 +13,10 @@ const SCRIPTS: &str = r#"{ "name": "t", "version": "1.0.0", "private": true, "sc
 } }"#;
 
 fn have_npm() -> bool {
-    Command::new("cmd.exe").args(["/d", "/c", "where npm"]).output().is_ok_and(|o| o.status.success())
+    Command::new("cmd.exe")
+        .args(["/d", "/c", "where npm"])
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn project(name: &str, npmrc: Option<&str>) -> PathBuf {
@@ -88,7 +91,10 @@ fn a_configured_script_shell_is_kept() {
         return;
     }
     // A project .npmrc choosing cmd.exe.
-    let dir = project("npmrc", Some("script-shell=C:\\Windows\\System32\\cmd.exe\n"));
+    let dir = project(
+        "npmrc",
+        Some("script-shell=C:\\Windows\\System32\\cmd.exe\n"),
+    );
     let (out, err) = sill_in(&dir, "npm run --silent os", &[]);
     assert_eq!(out.trim(), "Windows_NT", "stderr: {err}");
 
@@ -97,9 +103,11 @@ fn a_configured_script_shell_is_kept() {
     let (out, err) = sill_in(&dir, "npm_config_script_shell= npm run --silent os", &[]);
     assert_eq!(out.trim(), "Windows_NT", "stderr: {err}");
 
-    // SILL_NO_ENV_DEFAULTS turns it off.
-    let (out, err) = sill_in(&dir, "npm run --silent os", &[("SILL_NO_ENV_DEFAULTS", "1")]);
-    assert_eq!(out.trim(), "Windows_NT", "stderr: {err}");
+    // SHILL_NO_ENV_DEFAULTS and legacy SILL_NO_ENV_DEFAULTS both turn it off.
+    for var in ["SHILL_NO_ENV_DEFAULTS", "SILL_NO_ENV_DEFAULTS"] {
+        let (out, err) = sill_in(&dir, "npm run --silent os", &[(var, "1")]);
+        assert_eq!(out.trim(), "Windows_NT", "{var}: stderr: {err}");
+    }
 }
 
 #[test]

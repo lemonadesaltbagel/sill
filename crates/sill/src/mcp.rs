@@ -14,23 +14,25 @@
 //! can deliver background job completion notifications with zero polling.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ProgressNotificationParam, ServerCapabilities,
-    ServerConfig,
+    CallToolResult, ContentBlock, Implementation, ProgressNotificationParam, ProgressToken,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, ServiceExt as _, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::hooks::{ActiveJobRecord, Spool, events_dir, unix_ms_now};
+use crate::hooks::{ActiveJobRecord, CompletedJobInput, Spool, events_dir, unix_ms_now};
+use crate::util::{display_path, env_var_os, lock_unpoisoned, long_temp_dir, normalize_path};
 
 /// The argument that makes shill an MCP server.
 pub(crate) const ARG: &str = "--mcp";
@@ -49,6 +51,8 @@ const SHOWN_HEAD: usize = 8_000;
 const SHOWN_TAIL: usize = 22_000;
 /// Tail characters stored in the event spool for hook notifications.
 const SPOOL_TAIL_CHARS: usize = 1_200;
+/// Maximum tail bytes read from disk when building a spool completion summary.
+const SPOOL_TAIL_MAX_BYTES: u64 = 64 * 1024;
 
 /// The server's instructions; `{tools}` is what [`tools_here`] says.
 const INSTRUCTIONS: &str = "\
@@ -93,10 +97,10 @@ fn tools_here(on_path: impl Fn(&str) -> bool) -> String {
     text
 }
 
-fn on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
+fn detect_tools_here() -> String {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
     let exts: Vec<String> = if cfg!(windows) {
         std::env::var("PATHEXT")
             .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
@@ -107,10 +111,12 @@ fn on_path(name: &str) -> bool {
     } else {
         vec![String::new()]
     };
-    std::env::split_paths(&path).any(|dir| {
-        exts.iter().any(|ext| {
-            std::fs::metadata(dir.join(format!("{name}{ext}")))
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
+    tools_here(|name| {
+        dirs.iter().any(|dir| {
+            exts.iter().any(|ext| {
+                std::fs::metadata(dir.join(format!("{name}{ext}")))
+                    .is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
         })
     })
 }
@@ -137,72 +143,83 @@ pub struct BashArgs {
     /// and stop hooks do not wait for it to exit.
     #[serde(default)]
     pub is_daemon: bool,
-    /// Anything else the model sent, refused by name (see [`unknown_arguments`]).
+    /// Anything else the model sent, refused by name (see [`reject_unknown_arguments`]).
     #[serde(flatten)]
     #[schemars(skip)]
     pub other: HashMap<String, serde_json::Value>,
 }
 
-fn unknown_arguments(other: &HashMap<String, serde_json::Value>) -> Option<CallToolResult> {
+fn reject_unknown_arguments(
+    tool: &str,
+    allowed: &str,
+    ignored: &[&str],
+    other: &HashMap<String, serde_json::Value>,
+) -> Option<CallToolResult> {
     let mut names: Vec<&str> = other
         .keys()
         .map(String::as_str)
-        .filter(|k| *k != "description")
+        .filter(|k| !ignored.contains(k))
         .collect();
     if names.is_empty() {
         return None;
     }
     names.sort_unstable();
     Some(CallToolResult::error(vec![ContentBlock::text(format!(
-        "unknown argument(s) {}; `bash` takes command, wait_ms, timeout_ms, run_in_background and is_daemon",
-        names.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+        "unknown argument(s) {}; `{tool}` takes {allowed}",
+        names
+            .iter()
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
     ))]))
 }
 
-/// A job id given as a number or as a string (`"3"`, `"%3"`).
-fn job_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Id {
-        N(u32),
-        S(String),
-    }
-    match Id::deserialize(d)? {
-        Id::N(n) => Ok(n),
-        Id::S(s) => s
-            .trim()
-            .trim_start_matches('%')
-            .parse()
-            .map_err(serde::de::Error::custom),
+/// A job id given as an integer or string (`3`, `"3"`, `"%3"`), advertised as `i64` in
+/// JSON Schema so schema validators that reject `uint32` accept it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlexibleJobId(u32);
+
+impl<'de> Deserialize<'de> for FlexibleJobId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(u32),
+            Text(String),
+        }
+        let id = match Raw::deserialize(d)? {
+            Raw::Number(n) => n,
+            Raw::Text(s) => s
+                .trim()
+                .trim_start_matches('%')
+                .parse()
+                .map_err(serde::de::Error::custom)?,
+        };
+        Ok(Self(id))
     }
 }
 
-fn job_ids_opt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u32>>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Id {
-        N(u32),
-        S(String),
+impl JsonSchema for FlexibleJobId {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        i64::schema_name()
     }
-    let opt = Option::<Vec<Id>>::deserialize(d)?;
-    match opt {
-        None => Ok(None),
-        Some(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    Id::N(n) => out.push(n),
-                    Id::S(s) => out.push(
-                        s.trim()
-                            .trim_start_matches('%')
-                            .parse()
-                            .map_err(serde::de::Error::custom)?,
-                    ),
-                }
-            }
-            Ok(Some(out))
-        }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        i64::json_schema(generator)
     }
+
+    fn inline_schema() -> bool {
+        true
+    }
+}
+
+/// Whether `bash_wait` returns when any job finishes or waits for all watched jobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitMode {
+    #[default]
+    Any,
+    All,
 }
 
 fn default_wait_ms() -> u64 {
@@ -213,50 +230,49 @@ fn default_wait_ms() -> u64 {
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitArgs {
     /// Background job ids to wait for. Omit or pass empty to wait on all active non-daemon jobs.
-    #[serde(default, deserialize_with = "job_ids_opt")]
-    #[schemars(with = "Option<Vec<i64>>")]
-    pub ids: Option<Vec<u32>>,
+    #[serde(default)]
+    pub ids: Option<Vec<FlexibleJobId>>,
     /// `"any"` (default) returns as soon as any watched job finishes; `"all"` waits until every
     /// watched job finishes.
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: Option<WaitMode>,
     /// Maximum milliseconds to wait (default 120000, max 600000; 0 returns an immediate snapshot).
     #[serde(default = "default_wait_ms")]
     #[schemars(default = "default_wait_ms", with = "i64")]
     pub wait_ms: u64,
+    /// Anything else the model sent, refused by name.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub other: HashMap<String, serde_json::Value>,
 }
 
 /// Arguments of `bash_output`.
 #[derive(Deserialize, JsonSchema)]
 pub struct OutputArgs {
     /// The job id `bash` returned.
-    #[serde(
-        deserialize_with = "job_id",
-        alias = "job_id",
-        alias = "bash_id",
-        alias = "shell_id"
-    )]
-    #[schemars(with = "i64")]
-    pub id: u32,
+    #[serde(alias = "job_id", alias = "bash_id", alias = "shell_id")]
+    pub id: FlexibleJobId,
     /// Wait up to this many milliseconds for new output or for the job to end (default 0,
     /// at most 300000).
     #[serde(default)]
     #[schemars(with = "i64")]
     pub wait_ms: u64,
+    /// Anything else the model sent, refused by name.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub other: HashMap<String, serde_json::Value>,
 }
 
 /// Arguments of `bash_kill`.
 #[derive(Deserialize, JsonSchema)]
 pub struct KillArgs {
     /// The job id `bash` returned.
-    #[serde(
-        deserialize_with = "job_id",
-        alias = "job_id",
-        alias = "bash_id",
-        alias = "shell_id"
-    )]
-    #[schemars(with = "i64")]
-    pub id: u32,
+    #[serde(alias = "job_id", alias = "bash_id", alias = "shell_id")]
+    pub id: FlexibleJobId,
+    /// Anything else the model sent, refused by name.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub other: HashMap<String, serde_json::Value>,
 }
 
 /// What carries over from one command to the next.
@@ -305,7 +321,10 @@ pub struct Server {
 
 /// Runs the server on stdin and stdout until the client goes away, then exits.
 pub(crate) fn serve() -> ! {
-    let code = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let code = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(rt) => rt.block_on(async {
             let server = match Server::new() {
                 Ok(s) => s,
@@ -339,25 +358,28 @@ pub(crate) fn serve() -> ! {
 impl Server {
     fn new() -> std::io::Result<Self> {
         let shell = std::env::current_exe()?;
-        let temp = PathBuf::from(brush_core::sys::fs::long_path(
-            &std::env::temp_dir().to_string_lossy(),
-        ));
-        let dir = temp.join("shill-mcp").join(std::process::id().to_string());
+        let dir = long_temp_dir()
+            .join("shill-mcp")
+            .join(std::process::id().to_string());
         std::fs::create_dir_all(&dir)?;
-        let root = std::env::var_os("SHILL_MCP_ROOT")
-            .or_else(|| std::env::var_os("SILL_MCP_ROOT"))
+        let root = env_var_os("MCP_ROOT")
             .map(PathBuf::from)
             .filter(|d| d.is_dir());
         let cwd_settled = root.is_some();
         let cwd = root.map_or_else(std::env::current_dir, Ok)?;
         let spool = Arc::new(Spool::new(&events_dir(), &cwd));
-        let tools = tools_here(on_path);
+        let tools = detect_tools_here();
         let mut tool_router = Self::tool_router();
         if let Some(route) = tool_router.map.get_mut("bash") {
             route.attr.description = Some(BASH_DESCRIPTION.replace("{tools}", &tools).into());
         }
         let env = std::env::vars_os()
-            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
             .collect();
         Ok(Self {
             shell,
@@ -394,7 +416,12 @@ impl Server {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
-        if let Some(refused) = unknown_arguments(&args.other) {
+        if let Some(refused) = reject_unknown_arguments(
+            "bash",
+            "command, wait_ms, timeout_ms, run_in_background and is_daemon",
+            &["description"],
+            &args.other,
+        ) {
             return Ok(refused);
         }
         self.settle_cwd(&ctx).await;
@@ -405,22 +432,26 @@ impl Server {
             return self
                 .start_job(&args.command, args.is_daemon, hard_timeout)
                 .await
-                .map_err(io_error);
+                .map_err(|e| io_error(&e));
         }
 
         // One foreground command at a time: each starts where the last one left off.
         let mut session = self.session.lock().await;
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let files = Files::new(&self.dir, n);
-        std::fs::write(&files.cmd, &args.command).map_err(io_error)?;
-        std::fs::write(&files.restore, &session.state).map_err(io_error)?;
-        std::fs::write(&files.wrapper, wrapper(&files)).map_err(io_error)?;
+        let files = self
+            .prepare_command_files(&args.command, &session.state)
+            .map_err(|e| io_error(&e))?;
 
         let started = Instant::now();
-        let cwd_str = display(&session.cwd);
+        let cwd_str = display_path(&session.cwd);
         let (mut child, tree) = self
-            .spawn(&session, &files.wrapper, &files.out, &files.err, Some(&files.base))
-            .map_err(io_error)?;
+            .spawn(
+                &session,
+                &files.wrapper,
+                &files.out,
+                &files.err,
+                Some(&files.base),
+            )
+            .map_err(|e| io_error(&e))?;
         let tree = Arc::new(tree);
 
         // Determine whether wait expiry promotes to background or hard-kills.
@@ -434,10 +465,7 @@ impl Server {
         };
         let hard_deadline = hard_timeout.map(|d| started + d);
         let progress_token = ctx.meta.get_progress_token();
-        let mut progress_tick = tokio::time::interval(Duration::from_secs(PROGRESS_INTERVAL_SECS));
-        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate first tick so notifications start at +5s.
-        progress_tick.tick().await;
+        let mut progress_tick = progress_interval().await;
 
         let ended = loop {
             let next_deadline = match (wait_deadline, hard_deadline) {
@@ -462,7 +490,7 @@ impl Server {
                 }
             };
             tokio::select! {
-                status = child.wait() => break Ended::Exited(status.map_err(io_error)?.code()),
+                status = child.wait() => break Ended::Exited(status.map_err(|e| io_error(&e))?.code()),
                 is_hard = sleep_fut => {
                     break if is_hard { Ended::TimedOut } else { Ended::Backgrounded };
                 }
@@ -470,10 +498,7 @@ impl Server {
                 _ = progress_tick.tick(), if progress_token.is_some() => {
                     if let Some(ref token) = progress_token {
                         let secs = started.elapsed().as_secs_f64();
-                        let _ = ctx.peer.notify_progress(
-                            ProgressNotificationParam::new(token.clone(), secs)
-                                .with_message(format!("running ({secs:.0}s)")),
-                        ).await;
+                        send_progress(&ctx, token, secs, format!("running ({secs:.0}s)")).await;
                     }
                 }
             }
@@ -489,18 +514,18 @@ impl Server {
             let err_pos = err_bytes.len() as u64;
             let (out, _) = shape(&out_bytes, &files.out);
             let (err, _) = shape(&err_bytes, &files.err);
-            let id = self.register_background_job(
-                Some(child),
+            let id = self.register_background_job(BackgroundJobSpec {
+                child: Some(child),
                 tree,
-                args.command.clone(),
-                cwd_str,
-                args.is_daemon,
+                command: args.command.clone(),
+                cwd: cwd_str,
+                is_daemon: args.is_daemon,
                 started,
                 files,
                 out_pos,
                 err_pos,
                 hard_deadline,
-            );
+            });
             let footer = format!(
                 "still running as background job {id} (after {secs:.1} s); wait with bash_wait, \
                  read with bash_output (id {id}), or stop with bash_kill"
@@ -538,19 +563,22 @@ impl Server {
         let err = std::fs::read(&files.err).unwrap_or_default();
         let (out, out_cut) = shape(&out, &files.out);
         let (err, err_cut) = shape(&err, &files.err);
-        let err = err.replace(&format!("{}: ", display(&files.cmd)), "");
+        let err = err.replace(&format!("{}: ", display_path(&files.cmd)), "");
         let footer = match ended {
             Ended::Exited(code) => format!(
                 "exit {} · cwd {} · {secs:.1} s",
                 code.map_or_else(|| "?".into(), |c| c.to_string()),
-                display(&session.cwd)
+                display_path(&session.cwd)
             ),
-            Ended::TimedOut => format!(
-                "stopped after {:.1} s (timeout_ms {}), with the programs it started; for \
-                 something long-running use run_in_background or wait_ms",
-                secs,
-                args.timeout_ms.unwrap_or(DEFAULT_WAIT_MS)
-            ),
+            Ended::TimedOut => {
+                let effective_ms = hard_timeout.map_or(DEFAULT_WAIT_MS, |d| {
+                    u64::try_from(d.as_millis()).unwrap_or(MAX_TIMEOUT_MS)
+                });
+                format!(
+                    "stopped after {secs:.1} s (timeout_ms {effective_ms}), with the programs it \
+                     started; for something long-running use run_in_background or wait_ms"
+                )
+            }
             Ended::Cancelled => "cancelled; the command was stopped".into(),
             Ended::Backgrounded => unreachable!(),
         };
@@ -563,26 +591,26 @@ impl Server {
             0
         };
         if left > 0 {
-            let read_len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-            let out_pos = read_len(&files.out);
-            let err_pos = read_len(&files.err);
-            let id = self.register_background_job(
-                None,
+            let out_pos = file_len(&files.out);
+            let err_pos = file_len(&files.err);
+            let id = self.register_background_job(BackgroundJobSpec {
+                child: None,
                 tree,
-                args.command.clone(),
-                display(&session.cwd),
-                args.is_daemon,
+                command: args.command.clone(),
+                cwd: display_path(&session.cwd),
+                is_daemon: args.is_daemon,
                 started,
                 files,
                 out_pos,
                 err_pos,
-                None,
-            );
-            text.push_str(&format!(
+                hard_deadline: None,
+            });
+            let _ = write!(
+                text,
                 "\n{left} program(s) it started are still running: background job {id} \
                  (bash_wait/bash_output to track them, bash_kill to stop them; they end with \
                  this session). Use run_in_background for servers."
-            ));
+            );
         } else {
             files.remove(out_cut, err_cut);
         }
@@ -603,30 +631,24 @@ impl Server {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
-        let mode_all = match args.mode.as_deref().map(str::trim) {
-            None | Some("") | Some("any") => false,
-            Some("all") => true,
-            Some(other) => {
-                return Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "invalid mode `{other}`; expected `any` or `all`"
-                ))]));
-            }
-        };
+        if let Some(refused) =
+            reject_unknown_arguments("bash_wait", "ids, mode and wait_ms", &[], &args.other)
+        {
+            return Ok(refused);
+        }
+        let mode_all = matches!(args.mode.unwrap_or_default(), WaitMode::All);
 
         let target_ids: Vec<u32> = {
-            let jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let jobs = lock_unpoisoned(&self.jobs);
             match args.ids {
                 Some(ref ids) if !ids.is_empty() => {
-                    for &id in ids {
+                    for &FlexibleJobId(id) in ids {
                         if !jobs.contains_key(&id) {
                             return Ok(unknown_job(id, &jobs));
                         }
                     }
                     let mut uniq = Vec::with_capacity(ids.len());
-                    for &id in ids {
+                    for &FlexibleJobId(id) in ids {
                         if !uniq.contains(&id) {
                             uniq.push(id);
                         }
@@ -636,7 +658,9 @@ impl Server {
                 _ => {
                     let mut selected: Vec<u32> = jobs
                         .iter()
-                        .filter(|(_, j)| !j.is_daemon && (j.finished.is_none() || !j.reported_finished))
+                        .filter(|(_, j)| {
+                            !j.is_daemon && (j.finished.is_none() || !j.reported_finished)
+                        })
                         .map(|(&id, _)| id)
                         .collect();
                     selected.sort_unstable();
@@ -654,16 +678,17 @@ impl Server {
         let wait_started = Instant::now();
         let deadline = wait_started + Duration::from_millis(args.wait_ms.min(MAX_TIMEOUT_MS));
         let progress_token = ctx.meta.get_progress_token();
-        let mut progress_tick = tokio::time::interval(Duration::from_secs(PROGRESS_INTERVAL_SECS));
-        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        progress_tick.tick().await;
+        let mut progress_tick = progress_interval().await;
 
         loop {
+            // Register the waiter BEFORE locking and inspecting `self.jobs` so a
+            // concurrent `notify_waiters()` cannot be lost between unlock and select.
+            let notified = self.job_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let (ready, running_count) = {
-                let jobs = self
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let jobs = lock_unpoisoned(&self.jobs);
                 let mut done_count = 0usize;
                 let mut alive_count = 0usize;
                 for &id in &target_ids {
@@ -685,10 +710,9 @@ impl Server {
                 break;
             }
 
-            let notified = self.job_notify.notified();
             let sleep_until = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
             tokio::select! {
-                () = notified => {}
+                () = &mut notified => {}
                 () = sleep_until => break,
                 () = ctx.ct.cancelled() => {
                     return Ok(CallToolResult::success(vec![ContentBlock::text(
@@ -698,9 +722,11 @@ impl Server {
                 _ = progress_tick.tick(), if progress_token.is_some() => {
                     if let Some(ref token) = progress_token {
                         let secs = wait_started.elapsed().as_secs_f64();
-                        let _ = ctx.peer.notify_progress(
-                            ProgressNotificationParam::new(token.clone(), secs)
-                                .with_message(format!("waiting for {running_count} job(s) ({secs:.0}s)")),
+                        send_progress(
+                            &ctx,
+                            token,
+                            secs,
+                            format!("waiting for {running_count} job(s) ({secs:.0}s)"),
                         ).await;
                     }
                 }
@@ -710,10 +736,7 @@ impl Server {
         let mut sections = Vec::new();
         let mut ack_ids = Vec::new();
         {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut jobs = lock_unpoisoned(&self.jobs);
             for &id in &target_ids {
                 if let Some(job) = jobs.get_mut(&id) {
                     if job.finished.is_some() {
@@ -744,17 +767,28 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn bash_output(&self, params: Parameters<OutputArgs>) -> Result<CallToolResult, ErrorData> {
+    async fn bash_output(
+        &self,
+        params: Parameters<OutputArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
+        if let Some(refused) =
+            reject_unknown_arguments("bash_output", "id and wait_ms", &[], &args.other)
+        {
+            return Ok(refused);
+        }
+        let id = args.id.0;
         let deadline = Instant::now() + Duration::from_millis(args.wait_ms.min(MAX_OUTPUT_WAIT_MS));
         loop {
+            // Register BEFORE locking `self.jobs` so exit notifications aren't lost.
+            let notified = self.job_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let ready = {
-                let mut jobs = self
-                    .jobs
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let Some(job) = jobs.get_mut(&args.id) else {
-                    return Ok(unknown_job(args.id, &jobs));
+                let mut jobs = lock_unpoisoned(&self.jobs);
+                let Some(job) = jobs.get_mut(&id) else {
+                    return Ok(unknown_job(id, &jobs));
                 };
                 let running = job.is_running();
                 let fresh = job.has_new_output();
@@ -770,14 +804,14 @@ impl Server {
             };
             if let Some((text, finished)) = ready {
                 if finished {
-                    self.spool.ack_job(args.id);
+                    self.spool.ack_job(id);
                 }
                 return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
             }
-            let wait_slice = Duration::from_millis(200)
-                .min(deadline.saturating_duration_since(Instant::now()));
+            let wait_slice =
+                Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now()));
             tokio::select! {
-                () = self.job_notify.notified() => {}
+                () = &mut notified => {}
                 () = tokio::time::sleep(wait_slice) => {}
             }
         }
@@ -793,12 +827,13 @@ impl Server {
         )
     )]
     async fn bash_kill(&self, params: Parameters<KillArgs>) -> Result<CallToolResult, ErrorData> {
-        let id = params.0.id;
+        let args = params.0;
+        if let Some(refused) = reject_unknown_arguments("bash_kill", "id", &[], &args.other) {
+            return Ok(refused);
+        }
+        let id = args.id.0;
         let mut job = {
-            let mut jobs = self
-                .jobs
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut jobs = lock_unpoisoned(&self.jobs);
             match jobs.remove(&id) {
                 Some(job) => job,
                 None => return Ok(unknown_job(id, &jobs)),
@@ -852,12 +887,21 @@ impl Server {
             session.note = Some(format!(
                 "(shill: the client started this server in {}, which is no project's folder, so \
                  commands start in {}; cd to the project, or set SHILL_MCP_ROOT)\n",
-                display(&session.cwd),
-                display(&home)
+                display_path(&session.cwd),
+                display_path(&home)
             ));
             session.cwd = home;
             self.spool.set_cwd(&session.cwd);
         }
+    }
+
+    fn prepare_command_files(&self, command: &str, state: &str) -> std::io::Result<Files> {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let files = Files::new(&self.dir, n);
+        std::fs::write(&files.cmd, command)?;
+        std::fs::write(&files.restore, state)?;
+        std::fs::write(&files.wrapper, wrapper(&files))?;
+        Ok(files)
     }
 
     async fn start_job(
@@ -868,159 +912,61 @@ impl Server {
     ) -> std::io::Result<CallToolResult> {
         let mut session = self.session.lock().await;
         let note = session.note.take().unwrap_or_default();
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let files = Files::new(&self.dir, n);
-        std::fs::write(&files.cmd, command)?;
-        std::fs::write(&files.restore, &session.state)?;
-        std::fs::write(&files.wrapper, wrapper(&files))?;
+        let files = self.prepare_command_files(command, &session.state)?;
         let started = Instant::now();
         let (child, tree) = self.spawn(&session, &files.wrapper, &files.out, &files.err, None)?;
         let pid = child.id().unwrap_or(0);
-        let cwd_str = display(&session.cwd);
+        let cwd_str = display_path(&session.cwd);
         drop(session);
 
         let hard_deadline = hard_timeout.map(|d| started + d);
-        let id = self.register_background_job(
-            Some(child),
-            Arc::new(tree),
-            command.to_owned(),
-            cwd_str.clone(),
+        let id = self.register_background_job(BackgroundJobSpec {
+            child: Some(child),
+            tree: Arc::new(tree),
+            command: command.to_owned(),
+            cwd: cwd_str.clone(),
             is_daemon,
             started,
             files,
-            0,
-            0,
+            out_pos: 0,
+            err_pos: 0,
             hard_deadline,
-        );
+        });
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "{note}started background job {id} (pid {pid}) in {cwd_str}; wait with bash_wait, \
              read output with bash_output (id {id}), stop with bash_kill"
         ))]))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn register_background_job(
-        &self,
-        child: Option<tokio::process::Child>,
-        tree: Arc<tree::Tree>,
-        command: String,
-        cwd: String,
-        is_daemon: bool,
-        started: Instant,
-        files: Files,
-        out_pos: u64,
-        err_pos: u64,
-        hard_deadline: Option<Instant>,
-    ) -> u32 {
+    fn register_background_job(&self, spec: BackgroundJobSpec) -> u32 {
         let id = self.next_job.fetch_add(1, Ordering::Relaxed);
-        let out_path = files.out.clone();
-        let err_path = files.err.clone();
         let job = Job {
-            tree: Arc::clone(&tree),
-            command: command.clone(),
-            is_daemon,
-            started,
-            out: out_path.clone(),
-            err: err_path.clone(),
-            out_pos,
-            err_pos,
+            tree: Arc::clone(&spec.tree),
+            command: spec.command.clone(),
+            is_daemon: spec.is_daemon,
+            started: spec.started,
+            out: spec.files.out.clone(),
+            err: spec.files.err.clone(),
+            out_pos: spec.out_pos,
+            err_pos: spec.err_pos,
             finished: None,
             reported_finished: false,
         };
-        self.jobs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, job);
+        lock_unpoisoned(&self.jobs).insert(id, job);
         self.spool.record_started(ActiveJobRecord {
             id,
-            command: command.clone(),
-            cwd: cwd.clone(),
-            is_daemon,
+            command: spec.command.clone(),
+            cwd: spec.cwd.clone(),
+            is_daemon: spec.is_daemon,
             started_unix_ms: unix_ms_now(),
         });
 
         let jobs_ref = Arc::clone(&self.jobs);
         let notify_ref = Arc::clone(&self.job_notify);
         let spool_ref = Arc::clone(&self.spool);
-        tokio::spawn(async move {
-            let mut timed_out = false;
-            let mut exit_code: Option<i32> = None;
-
-            if let Some(mut child) = child {
-                let wait_res = match hard_deadline {
-                    Some(d) => {
-                        tokio::select! {
-                            s = child.wait() => Some(s),
-                            () = tokio::time::sleep_until(tokio::time::Instant::from_std(d)) => None,
-                        }
-                    }
-                    None => Some(child.wait().await),
-                };
-                match wait_res {
-                    Some(Ok(status)) => exit_code = status.code(),
-                    Some(Err(_)) => {}
-                    None => {
-                        timed_out = true;
-                        tree.kill();
-                        let _ = child.wait().await;
-                    }
-                }
-            }
-
-            // For adopted leftover processes (or children that spawned detached helpers inside
-            // the Job Object), wait until the Job Object drains or the hard deadline fires.
-            while tree.remaining() > 0 {
-                if let Some(d) = hard_deadline
-                    && Instant::now() >= d
-                {
-                    timed_out = true;
-                    tree.kill();
-                    break;
-                }
-                // Stop polling if the job was removed by bash_kill.
-                let still_tracked = jobs_ref
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains_key(&id);
-                if !still_tracked {
-                    files.remove(false, false);
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            files.remove(true, true);
-
-            let output_tail = read_spool_tail(&out_path, &err_path);
-            let mut still_present = false;
-            {
-                let mut jobs = jobs_ref
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(job) = jobs.get_mut(&id) {
-                    job.finished = Some(FinishedInfo {
-                        exit_code,
-                        timed_out,
-                        duration_ms,
-                    });
-                    still_present = true;
-                }
-            }
-            if still_present {
-                spool_ref.record_completed(
-                    id,
-                    command,
-                    cwd,
-                    is_daemon,
-                    exit_code,
-                    duration_ms,
-                    output_tail,
-                );
-            }
-            notify_ref.notify_waiters();
-        });
-
+        tokio::spawn(monitor_background_job(
+            id, spec, jobs_ref, notify_ref, spool_ref,
+        ));
         id
     }
 
@@ -1071,6 +1017,131 @@ impl ServerHandler for Server {
             .with_server_info(Implementation::new("shill", env!("CARGO_PKG_VERSION")))
             .with_instructions(self.instructions.clone())
     }
+}
+
+struct BackgroundJobSpec {
+    child: Option<tokio::process::Child>,
+    tree: Arc<tree::Tree>,
+    command: String,
+    cwd: String,
+    is_daemon: bool,
+    started: Instant,
+    files: Files,
+    out_pos: u64,
+    err_pos: u64,
+    hard_deadline: Option<Instant>,
+}
+
+async fn monitor_background_job(
+    id: u32,
+    spec: BackgroundJobSpec,
+    jobs_ref: Arc<std::sync::Mutex<HashMap<u32, Job>>>,
+    notify_ref: Arc<tokio::sync::Notify>,
+    spool_ref: Arc<Spool>,
+) {
+    let BackgroundJobSpec {
+        child,
+        tree,
+        command,
+        cwd,
+        is_daemon,
+        started,
+        files,
+        hard_deadline,
+        ..
+    } = spec;
+    let out_path = files.out.clone();
+    let err_path = files.err.clone();
+    let mut timed_out = false;
+    let mut exit_code: Option<i32> = None;
+
+    if let Some(mut child) = child {
+        let wait_res = match hard_deadline {
+            Some(d) => {
+                tokio::select! {
+                    s = child.wait() => Some(s),
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(d)) => None,
+                }
+            }
+            None => Some(child.wait().await),
+        };
+        match wait_res {
+            Some(Ok(status)) => exit_code = status.code(),
+            Some(Err(_)) => {}
+            None => {
+                timed_out = true;
+                tree.kill();
+                let _ = child.wait().await;
+            }
+        }
+    }
+
+    // For adopted leftover processes (or children that spawned detached helpers inside
+    // the Job Object), wait until the Job Object drains or the hard deadline fires.
+    while tree.remaining() > 0 {
+        if let Some(d) = hard_deadline
+            && Instant::now() >= d
+        {
+            timed_out = true;
+            tree.kill();
+            break;
+        }
+        // Stop polling if the job was removed by bash_kill.
+        if !lock_unpoisoned(&jobs_ref).contains_key(&id) {
+            files.remove(false, false);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    files.remove(true, true);
+
+    let output_tail = read_spool_tail(&out_path, &err_path);
+    let mut still_present = false;
+    {
+        let mut jobs = lock_unpoisoned(&jobs_ref);
+        if let Some(job) = jobs.get_mut(&id) {
+            job.finished = Some(FinishedInfo {
+                exit_code,
+                timed_out,
+                duration_ms,
+            });
+            still_present = true;
+        }
+    }
+    if still_present {
+        spool_ref.record_completed(CompletedJobInput {
+            id,
+            command,
+            cwd,
+            is_daemon,
+            exit_code,
+            duration_ms,
+            output_tail,
+        });
+    }
+    notify_ref.notify_waiters();
+}
+
+async fn progress_interval() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(Duration::from_secs(PROGRESS_INTERVAL_SECS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so notifications start at +5s.
+    tick.tick().await;
+    tick
+}
+
+async fn send_progress(
+    ctx: &RequestContext<RoleServer>,
+    token: &ProgressToken,
+    secs: f64,
+    message: String,
+) {
+    let _ = ctx
+        .peer
+        .notify_progress(ProgressNotificationParam::new(token.clone(), secs).with_message(message))
+        .await;
 }
 
 enum Ended {
@@ -1129,8 +1200,8 @@ impl Files {
 fn wrapper(files: &Files) -> String {
     format!(
         ". {restore} 2>/dev/null; set +o errexit; shopt -s expand_aliases; eval \"$(< {cmd})\"",
-        restore = single_quote(&display(&files.restore)),
-        cmd = single_quote(&display(&files.cmd)),
+        restore = single_quote(&display_path(&files.restore)),
+        cmd = single_quote(&display_path(&files.cmd)),
     )
 }
 
@@ -1141,22 +1212,27 @@ fn single_quote(s: &str) -> String {
 fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let path = if rest.len() > 2 && rest.as_bytes()[2] == b':' {
-        &rest[1..]
-    } else {
-        rest
-    };
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut it = path.bytes();
+    let mut bytes = Vec::with_capacity(rest.len());
+    let mut it = rest.bytes();
     while let Some(b) = it.next() {
         if b == b'%' {
-            let hex: String = [it.next()?, it.next()?].iter().map(|&c| c as char).collect();
+            let hex: String = [it.next()?, it.next()?]
+                .iter()
+                .map(|&c| c as char)
+                .collect();
             bytes.push(u8::from_str_radix(&hex, 16).ok()?);
         } else {
             bytes.push(b);
         }
     }
-    Some(PathBuf::from(String::from_utf8(bytes).ok()?))
+    let decoded = String::from_utf8(bytes).ok()?;
+    let b = decoded.as_bytes();
+    let path = if b.len() > 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        &decoded[1..]
+    } else {
+        &decoded
+    };
+    Some(PathBuf::from(path))
 }
 
 fn is_no_projects_dir(dir: &Path) -> bool {
@@ -1164,16 +1240,17 @@ fn is_no_projects_dir(dir: &Path) -> bool {
 }
 
 fn is_no_projects_dir_with(dir: &Path, client_dirs: &[PathBuf]) -> bool {
-    let var = |v: &str| std::env::var_os(v).map(|p| comparable(Path::new(&p)));
-    let under = |dir: &str, p: &str| !p.is_empty() && (dir == p || dir.starts_with(&format!("{p}/")));
-    let dir = comparable(dir);
+    let var = |v: &str| std::env::var_os(v).map(|p| normalize_path(Path::new(&p)));
+    let under =
+        |dir: &str, p: &str| !p.is_empty() && (dir == p || dir.starts_with(&format!("{p}/")));
+    let dir = normalize_path(dir);
     let system = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)"]
         .iter()
         .filter_map(|v| var(v))
         .any(|p| under(&dir, &p));
     let client = client_dirs
         .iter()
-        .map(|p| comparable(p))
+        .map(|p| normalize_path(p))
         .any(|p| under(&dir, &p));
     let temp = ["TEMP", "TMP"]
         .iter()
@@ -1228,10 +1305,10 @@ fn ancestor_exes() -> Vec<PathBuf> {
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = u32::try_from(std::mem::size_of::<PROCESSENTRY32W>()).unwrap_or(0);
-        let mut ok = Process32FirstW(snap, &mut e);
+        let mut ok = Process32FirstW(snap, &raw mut e);
         while ok != 0 {
             parents.insert(e.th32ProcessID, e.th32ParentProcessID);
-            ok = Process32NextW(snap, &mut e);
+            ok = Process32NextW(snap, &raw mut e);
         }
         CloseHandle(snap);
     }
@@ -1250,7 +1327,8 @@ fn ancestor_exes() -> Vec<PathBuf> {
             if !h.is_null() {
                 let mut buf = vec![0u16; 32768];
                 let mut len = u32::try_from(buf.len()).unwrap_or(0);
-                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0
+                if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &raw mut len)
+                    != 0
                 {
                     buf.truncate(len as usize);
                     out.push(PathBuf::from(std::ffi::OsString::from_wide(&buf)));
@@ -1268,21 +1346,6 @@ const fn ancestor_exes() -> Vec<PathBuf> {
     Vec::new()
 }
 
-fn comparable(p: &Path) -> String {
-    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let s = display(&p);
-    let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
-    if s.is_empty() {
-        "/".to_owned()
-    } else {
-        s.to_lowercase()
-    }
-}
-
-fn display(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
-}
-
 fn parse_env(bytes: &[u8]) -> Vec<(String, String)> {
     String::from_utf8_lossy(bytes)
         .split('\0')
@@ -1293,13 +1356,14 @@ fn parse_env(bytes: &[u8]) -> Vec<(String, String)> {
         .collect()
 }
 
-fn decode(bytes: &[u8]) -> String {
-    brush_core::text::decode_output(bytes)
+fn clean_output(bytes: &[u8]) -> String {
+    let decoded = brush_core::text::decode_output(bytes);
+    let plain = strip_ansi(&decoded).replace("\r\n", "\n");
+    without_java_note(&plain)
 }
 
 fn shape(bytes: &[u8], file: &Path) -> (String, bool) {
-    let text = strip_ansi(&decode(bytes)).replace("\r\n", "\n");
-    let text = without_java_note(&text);
+    let text = clean_output(bytes);
     let count = text.chars().count();
     if count <= SHOWN_HEAD + SHOWN_TAIL {
         return (text, false);
@@ -1310,18 +1374,32 @@ fn shape(bytes: &[u8], file: &Path) -> (String, bool) {
     (
         format!(
             "{head}\n[... {cut} characters left out; the whole output is in {} ...]\n{tail}",
-            display(file)
+            display_path(file)
         ),
         true,
     )
 }
 
+fn read_tail_bytes(path: &Path, max_bytes: u64) -> Vec<u8> {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = f.metadata().map_or(0, |m| m.len());
+    if len > max_bytes {
+        let _ = f.seek(SeekFrom::Start(len - max_bytes));
+    }
+    let mut buf = Vec::new();
+    let _ = f.read_to_end(&mut buf);
+    buf
+}
+
 fn read_spool_tail(out: &Path, err: &Path) -> String {
     let read_tail_file = |p: &Path| -> String {
-        let Ok(bytes) = std::fs::read(p) else {
+        let bytes = read_tail_bytes(p, SPOOL_TAIL_MAX_BYTES);
+        if bytes.is_empty() {
             return String::new();
-        };
-        let text = without_java_note(&strip_ansi(&decode(&bytes)).replace("\r\n", "\n"));
+        }
+        let text = clean_output(&bytes);
         let count = text.chars().count();
         if count <= SPOOL_TAIL_CHARS {
             text
@@ -1404,16 +1482,23 @@ fn report(out: &str, err: &str, footer: &str) -> String {
 }
 
 fn unknown_job(id: u32, jobs: &HashMap<u32, Job>) -> CallToolResult {
-    let mut ids: Vec<_> = jobs.keys().map(u32::to_string).collect();
-    ids.sort();
+    let mut ids: Vec<u32> = jobs.keys().copied().collect();
+    ids.sort_unstable();
     let known = if ids.is_empty() {
         "none".into()
     } else {
-        ids.join(", ")
+        ids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     CallToolResult::error(vec![ContentBlock::text(format!(
         "no background job {id} (running or unread jobs: {known})"
     ))])
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
 }
 
 impl Job {
@@ -1422,8 +1507,7 @@ impl Job {
     }
 
     fn has_new_output(&self) -> bool {
-        let len = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
-        len(&self.out) > self.out_pos || len(&self.err) > self.err_pos
+        file_len(&self.out) > self.out_pos || file_len(&self.err) > self.err_pos
     }
 
     fn read_new(&mut self) -> String {
@@ -1460,7 +1544,7 @@ fn read_from(path: &Path, pos: &mut u64) -> Vec<u8> {
     buf
 }
 
-fn io_error(e: std::io::Error) -> ErrorData {
+fn io_error(e: &std::io::Error) -> ErrorData {
     ErrorData::internal_error(format!("shill: {e}"), None)
 }
 
@@ -1517,11 +1601,6 @@ mod tree {
             0
         }
     }
-
-    #[cfg(not(windows))]
-    impl Drop for Tree {
-        fn drop(&mut self) {}
-    }
 }
 
 #[cfg(test)]
@@ -1543,7 +1622,10 @@ mod tests {
 
     #[test]
     fn output_is_shaped() {
-        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m \x1b]0;title\x07ok"), "red ok");
+        assert_eq!(
+            strip_ansi("\x1b[31mred\x1b[0m \x1b]0;title\x07ok"),
+            "red ok"
+        );
         let (text, cut) = shape(b"a\r\nb\r\n", Path::new("f"));
         assert_eq!((text.as_str(), cut), ("a\nb\n", false));
         let long = "x".repeat(SHOWN_HEAD + SHOWN_TAIL + 5);
@@ -1601,7 +1683,13 @@ mod tests {
         let described = BASH_DESCRIPTION.replace("{tools}", &text);
         assert!(!described.contains("{tools}"));
         let missing = described.split("not installed:").nth(1).unwrap_or("");
-        assert!(!missing.split(')').next().unwrap_or("").contains("apply_patch"));
+        assert!(
+            !missing
+                .split(')')
+                .next()
+                .unwrap_or("")
+                .contains("apply_patch")
+        );
         assert!(INSTRUCTIONS.contains("{tools}"));
     }
 
@@ -1612,10 +1700,37 @@ mod tests {
             Some(PathBuf::from("C:/My Project"))
         );
         assert_eq!(
+            file_uri_path("file:///c%3A/My%20Project"),
+            Some(PathBuf::from("c:/My Project"))
+        );
+        assert_eq!(
             file_uri_path("file:///home/me/x"),
             Some(PathBuf::from("/home/me/x"))
         );
         assert_eq!(file_uri_path("https://x"), None);
+    }
+
+    #[test]
+    fn flexible_job_id_and_wait_mode_deserialization() {
+        assert_eq!(
+            serde_json::from_str::<FlexibleJobId>("7").unwrap(),
+            FlexibleJobId(7)
+        );
+        assert_eq!(
+            serde_json::from_str::<FlexibleJobId>("\"%7\"").unwrap(),
+            FlexibleJobId(7)
+        );
+        assert_eq!(
+            serde_json::from_str::<FlexibleJobId>("\" 12 \"").unwrap(),
+            FlexibleJobId(12)
+        );
+        assert_eq!(
+            serde_json::from_str::<WaitArgs>(r#"{"ids":["%2", 10], "mode":"all"}"#)
+                .unwrap()
+                .mode,
+            Some(WaitMode::All)
+        );
+        assert!(serde_json::from_str::<WaitArgs>(r#"{"mode":"first"}"#).is_err());
     }
 
     #[test]

@@ -25,145 +25,18 @@ import glob
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from winjob import ProcessTree  # noqa: E402
+
 RAN = re.compile(
     r"(\d+) test case\(s\) ran: (\d+) succeeded, (\d+) failed, (\d+) known to fail, (\d+) skipped"
 )
 CASE = re.compile(r"^\* Test case: \[(.*?)\]")
-
-if os.name == "nt":
-    import ctypes
-    from ctypes import wintypes
-
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _ntdll = ctypes.WinDLL("ntdll")
-
-    class _IoCounters(ctypes.Structure):
-        _fields_ = [(n, ctypes.c_ulonglong) for n in (
-            "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-            "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
-
-    class _BasicLimit(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class _ExtendedLimit(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _BasicLimit),
-            ("IoInfo", _IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    class _BasicAccounting(ctypes.Structure):
-        _fields_ = [
-            ("TotalUserTime", ctypes.c_int64),
-            ("TotalKernelTime", ctypes.c_int64),
-            ("ThisPeriodTotalUserTime", ctypes.c_int64),
-            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
-            ("TotalPageFaultCount", wintypes.DWORD),
-            ("TotalProcesses", wintypes.DWORD),
-            ("ActiveProcesses", wintypes.DWORD),
-            ("TotalTerminatedProcesses", wintypes.DWORD),
-        ]
-
-    _k32.CreateJobObjectW.restype = wintypes.HANDLE
-    _k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
-    _k32.QueryInformationJobObject.argtypes = [
-        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID]
-    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
-
-    _JOB_BASIC_ACCOUNTING = 1
-    _JOB_EXTENDED_LIMIT = 9
-    _KILL_ON_JOB_CLOSE = 0x2000
-    _CREATE_SUSPENDED = 0x4
-
-    def _check(ok, what):
-        if not ok:
-            raise OSError(ctypes.get_last_error(), what)
-
-    class ProcessTree:
-        """A process started suspended inside a kill-on-close Job Object."""
-
-        def __init__(self, argv, **popen_kwargs):
-            self.job = _k32.CreateJobObjectW(None, None)
-            _check(self.job, "CreateJobObjectW")
-            info = _ExtendedLimit()
-            info.BasicLimitInformation.LimitFlags = _KILL_ON_JOB_CLOSE
-            _check(_k32.SetInformationJobObject(
-                self.job, _JOB_EXTENDED_LIMIT, ctypes.byref(info), ctypes.sizeof(info)),
-                "SetInformationJobObject")
-            self.proc = subprocess.Popen(argv, creationflags=_CREATE_SUSPENDED, **popen_kwargs)
-            handle = wintypes.HANDLE(int(self.proc._handle))
-            _check(_k32.AssignProcessToJobObject(self.job, handle), "AssignProcessToJobObject")
-            _ntdll.NtResumeProcess(handle)
-
-        def accounting(self):
-            acct = _BasicAccounting()
-            _k32.QueryInformationJobObject(
-                self.job, _JOB_BASIC_ACCOUNTING, ctypes.byref(acct), ctypes.sizeof(acct), None)
-            return acct.TotalProcesses, acct.ActiveProcesses
-
-        def processes(self):
-            """The command lines of the processes still in the job."""
-            # JOBOBJECT_BASIC_PROCESS_ID_LIST (class 3): two DWORD counts (the second is how
-            # many ids follow), then the ids.
-            buf = (ctypes.c_size_t * 1025)()
-            if not _k32.QueryInformationJobObject(self.job, 3, buf, ctypes.sizeof(buf), None):
-                return []
-            pids = [str(buf[1 + i]) for i in range(min(buf[0] >> 32, 1024))]
-            if not pids:
-                return []
-            ps = ("Get-CimInstance Win32_Process | Where-Object { @(" + ",".join(pids) + ") -contains $_.ProcessId } | "
-                  "ForEach-Object { [string]$_.ProcessId + ' (parent ' + $_.ParentProcessId + ') ' + $_.CommandLine }")
-            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
-            return out.stdout.decode("utf-8", "replace").splitlines()
-
-        def kill_all(self):
-            _k32.TerminateJobObject(self.job, 1)
-            self.proc.wait()
-            _k32.CloseHandle(self.job)
-
-else:
-
-    class ProcessTree:
-        """POSIX stand-in for local runs: a new session, killed as a group."""
-
-        def __init__(self, argv, **popen_kwargs):
-            self.proc = subprocess.Popen(argv, start_new_session=True, **popen_kwargs)
-
-        def accounting(self):
-            return None, None
-
-        def processes(self):
-            return []
-
-        def kill_all(self):
-            try:
-                os.killpg(self.proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            self.proc.wait()
 
 
 def test_binary(target_dir):

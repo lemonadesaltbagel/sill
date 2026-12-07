@@ -27,10 +27,11 @@ schemars = "1"
 serde = { workspace = true }
 # Arguments a tool doesn't take (src/mcp.rs `unknown_arguments`).
 serde_json = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "fs", "io-std", "sync"] }
-
-[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
 # The invisible console (src/lib.rs `console`); same version as brush-core's.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

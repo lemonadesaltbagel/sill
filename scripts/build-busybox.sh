@@ -14,7 +14,9 @@ set -euo pipefail
 out=$(realpath -m "$1")
 here=$(cd "$(dirname "$0")/.." && pwd)
 rev=169694ebdba292f6533f78aeea678bfbb907396c
-src=$(mktemp -d)/busybox-w32
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+src=$work/busybox-w32
 
 git init -q "$src"
 git -C "$src" fetch -q --depth 1 https://github.com/rmyorston/busybox-w32.git "$rev"
