@@ -130,14 +130,18 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ReadCommand {
                 Some(line.clone()),
                 brush_core::ExecutionResult::general_error(),
             ),
-            ReadResult::Eof(None) | ReadResult::Interrupted | ReadResult::InputNotReady => {
-                (None, brush_core::ExecutionResult::general_error())
-            }
+            ReadResult::Eof(None) => (None, brush_core::ExecutionResult::general_error()),
             ReadResult::TimedOut(partial) => (
                 partial.clone(),
                 brush_core::ExecutionResult::new(TIMEOUT_EXIT_CODE),
             ),
-            ReadResult::InputReady => (None, brush_core::ExecutionResult::success()),
+            // sill: bash leaves the target variables untouched when nothing was read:
+            // `-t 0` only polls for input, and an interrupted read (Ctrl+C) assigns
+            // nothing. EOF and timeout still assign, empty when nothing came in.
+            ReadResult::InputReady => return Ok(brush_core::ExecutionResult::success()),
+            ReadResult::InputNotReady | ReadResult::Interrupted => {
+                return Ok(brush_core::ExecutionResult::general_error());
+            }
         };
 
         // Assign input to variables based on options.
