@@ -59,8 +59,16 @@ enum Op {
 struct Hunk {
     anchor: Option<String>,
     old: Vec<String>,
-    new: Vec<String>,
+    new: Vec<NewLine>,
     at_eof: bool,
+}
+
+/// A line of the replacement: the source line at this index in [`Hunk::old`], or an
+/// addition written in the patch.
+#[derive(Debug, PartialEq, Eq)]
+enum NewLine {
+    Context(usize),
+    Added(String),
 }
 
 #[expect(clippy::too_many_lines)]
@@ -140,16 +148,13 @@ fn parse(text: &str) -> Result<Vec<Op>, String> {
                     let first = chars.next();
                     let rest = chars.as_str();
                     match first {
-                        Some('+') => h.new.push(rest.to_owned()),
+                        Some('+') => h.new.push(NewLine::Added(rest.to_owned())),
                         Some('-') => h.old.push(rest.to_owned()),
-                        Some(' ') => {
+                        // A context line, matched loosely: keep the source's own line.
+                        Some(' ') | None => {
+                            let at = h.old.len();
+                            h.new.push(NewLine::Context(at));
                             h.old.push(rest.to_owned());
-                            h.new.push(rest.to_owned());
-                        }
-                        // An empty line is an empty context line.
-                        None => {
-                            h.old.push(String::new());
-                            h.new.push(String::new());
                         }
                         Some(_) => {
                             return Err(format!("in Update File {path}: unexpected line: {l}"));
@@ -297,8 +302,15 @@ fn apply_hunks(path: &str, content: &str, hunks: &[Hunk]) -> Result<String, Stri
                 )
             })?
         };
-        text.lines
-            .splice(at..at + h.old.len(), h.new.iter().cloned());
+        let replacement: Vec<String> = h
+            .new
+            .iter()
+            .map(|l| match l {
+                NewLine::Context(i) => text.lines[at + i].clone(),
+                NewLine::Added(s) => s.clone(),
+            })
+            .collect();
+        text.lines.splice(at..at + h.old.len(), replacement);
         pos = at + h.new.len();
     }
     if text.lines.is_empty() {
@@ -536,5 +548,29 @@ mod tests {
         );
         assert!(!dir.join("keep.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keeps_the_indentation_of_unchanged_context_lines() {
+        let h = hunks(
+            "*** Begin Patch\n*** Update File: greet.py\n@@\n name = 'Ada'\n-    return name\n+    return name.upper()\n*** End Patch",
+        );
+        let src = "def greet():\n    name = 'Ada'\n    return name\n";
+        assert_eq!(
+            apply_hunks("greet.py", src, &h).unwrap(),
+            "def greet():\n    name = 'Ada'\n    return name.upper()\n"
+        );
+    }
+
+    #[test]
+    fn mixed_change_keeps_source_context_with_crlf_and_trailing_spaces() {
+        let h = hunks(
+            "*** Begin Patch\r\n*** Update File: a.txt\r\n@@\r\n first\r\n-old\r\n+new\r\n middle\r\n \r\n last\r\n*** End Patch\r\n",
+        );
+        let src = "first  \r\nold\r\n  middle\r\n\t \r\n last\r\n";
+        assert_eq!(
+            apply_hunks("a.txt", src, &h).unwrap(),
+            "first  \r\nnew\r\n  middle\r\n\t \r\n last\r\n"
+        );
     }
 }
