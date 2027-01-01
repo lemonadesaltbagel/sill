@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use clap::Parser;
 
@@ -69,6 +69,36 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
             }
         };
 
+        // Bash compatibility
+        // https://www.gnu.org/software/bash/manual/bash.html#index-cd
+        // A relative target whose first component is neither `.' nor `..' is looked up in
+        // the colon-separated `$CDPATH` before the current directory; an empty entry
+        // stands for the current directory.
+        if !target_dir.has_root()
+            && !matches!(
+                target_dir.components().next(),
+                Some(Component::CurDir | Component::ParentDir)
+            )
+            && let Some(cdpath) = context.shell.env_str("CDPATH")
+        {
+            for entry in split_cdpath(&cdpath) {
+                // A relative entry is made absolute, like the current directory would be
+                // (and, on Windows, `/c/x' reaches the drive it names).
+                let candidate = if entry.is_empty() {
+                    context.shell.absolute_path(&target_dir)
+                } else {
+                    context.shell.absolute_path(entry).join(&target_dir)
+                };
+                if !candidate.is_dir() {
+                    continue;
+                }
+                target_dir = candidate;
+                // Only a non-empty entry is reported; an empty one is the current directory.
+                should_print |= !entry.is_empty();
+                break;
+            }
+        }
+
         if self.use_physical_dir
             || context
                 .shell
@@ -84,7 +114,12 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
                 Ok(dir) => target_dir = dir,
                 Err(e) => {
                     let why = error::io_message(&e);
-                    writeln!(context.stderr(), "{}: {}: {why}", context.command_name, target_dir.display())?;
+                    writeln!(
+                        context.stderr(),
+                        "{}: {}: {why}",
+                        context.command_name,
+                        target_dir.display()
+                    )?;
                     return Ok(ExecutionResult::general_error());
                 }
             }
@@ -98,7 +133,12 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
                 error::ErrorKind::NotADirectory(_) => "Not a directory".to_owned(),
                 _ => e.to_string(),
             };
-            writeln!(context.stderr(), "{}: {}: {why}", context.command_name, target_dir.display())?;
+            writeln!(
+                context.stderr(),
+                "{}: {}: {why}",
+                context.command_name,
+                target_dir.display()
+            )?;
             return Ok(ExecutionResult::general_error());
         }
 
@@ -112,5 +152,37 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
         }
 
         Ok(ExecutionResult::success())
+    }
+}
+
+/// Splits `$CDPATH` into its entries. Empty entries are kept: they stand for the current
+/// directory. A `PATH`-like list is split the way the shell splits `PATH` (`:` on Unix; on
+/// Windows also `;`, except for a drive's colon, as in `C:\x`).
+fn split_cdpath(cdpath: &str) -> Vec<&str> {
+    #[cfg(not(windows))]
+    {
+        cdpath.split(':').collect()
+    }
+    #[cfg(windows)]
+    {
+        let mut entries = vec![];
+        for chunk in cdpath.split(';') {
+            let bytes = chunk.as_bytes();
+            let mut start = 0;
+            for (i, b) in bytes.iter().enumerate() {
+                if *b != b':' {
+                    continue;
+                }
+                let is_drive_colon = i == start + 1
+                    && bytes[start].is_ascii_alphabetic()
+                    && matches!(bytes.get(i + 1), None | Some(b'\\' | b'/'));
+                if !is_drive_colon {
+                    entries.push(&chunk[start..i]);
+                    start = i + 1;
+                }
+            }
+            entries.push(&chunk[start..]);
+        }
+        entries
     }
 }
